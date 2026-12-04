@@ -16,6 +16,7 @@ primary_region = 'iad'
   S3_ENDPOINT = "https://t3.storage.dev"
   S3_BUCKET = "snowy-snow-9241"
   S3_REGION = "auto"
+  ANALYTICS_DISABLED = "true"
   GUID = "1000"
   PUID = "1000"
 
