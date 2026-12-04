@@ -8,6 +8,7 @@ primary_region = 'iad'
 
 [build]
   dockerfile = "docker/Dockerfile"
+
 [http_service]
   internal_port = 1411
   force_https = true
@@ -20,3 +21,8 @@ primary_region = 'iad'
   memory = '1gb'
   cpu_kind = 'shared'
   cpus = 1
+  
+[mounts]
+  source = "data"
+  destination = "/app/data"
+  initial_size = "1gb"
