@@ -54,6 +54,10 @@ func (f fakeAPIAccess) RequireAdminAccessForClients(context.Context, *gorm.DB, a
 	return nil
 }
 
+func (f fakeAPIAccess) RemoveClientSubjectAccess(context.Context, *gorm.DB, string) error {
+	return nil
+}
+
 func (f fakeAPIAccess) AllowedScopesForAudience(_ context.Context, _ *gorm.DB, _ string, audience string, subjectType SubjectType) ([]string, bool, bool, error) {
 	bySubject, exists := f.allowed[audience]
 	if !exists {
@@ -266,7 +270,7 @@ func TestValidateGrantAPIAccessFollowsCurrentClientGrant(t *testing.T) {
 		session := NewEmptySession()
 		session.Subject = subject
 		request := fosite.NewAccessRequest(session)
-		request.Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: "client-1"}}}
+		request.Client = Client{Client: model.Client{Base: model.Base{ID: "client-1"}}}
 		request.GrantedAudience = audience
 		request.GrantedScope = scopes
 		return request

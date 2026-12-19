@@ -14,6 +14,7 @@
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
 	import { createForm, pickSchemaValues } from '#lib/utils/form-util.ts';
 	import { trackFormChanges } from '#lib/utils/unsaved-changes-util.svelte.ts';
+	import { emailSchema } from '#lib/utils/zod-util.ts';
 	import BanIcon from '~icons/solar/forbidden-circle-bold';
 	import AtSignIcon from '~icons/solar/mention-circle-bold-duotone';
 	import BadgeCheckIcon from '~icons/solar/verified-check-bold-duotone';
@@ -80,7 +81,7 @@
 				.optional(),
 			smtpUser: z.string().optional(),
 			smtpPassword: z.string().optional(),
-			smtpFrom: z.email().or(z.literal('')).optional(),
+			smtpFrom: emailSchema().or(z.literal('')).optional(),
 			smtpTls: z.enum(['none', 'starttls', 'tls']),
 			smtpSkipCertVerify: z.boolean(),
 			emailVerification: z.enum(['disabled', 'optional', 'required'])
@@ -186,7 +187,7 @@
 	// The features that only work by email are turned off in the same save, since the server refuses them while emails are off
 	function onDisable() {
 		const verificationOn = appConfig.emailVerification !== 'disabled';
-		const loginCodesOn = appConfig.emailOneTimeAccessAsUnauthenticatedEnabled;
+		const loginCodesOn = appConfig.emailLoginCodes !== 'disabled';
 		openConfirmDialog({
 			title: m.config_disable_emails_title(),
 			message: [
@@ -204,7 +205,7 @@
 					await callback({
 						smtpEnabled: false,
 						...(verificationOn ? { emailVerification: 'disabled' as const } : {}),
-						...(loginCodesOn ? { emailOneTimeAccessAsUnauthenticatedEnabled: false } : {})
+						...(loginCodesOn ? { emailLoginCodes: 'disabled' as const } : {})
 					});
 					smtpEnabled = false;
 					if (verificationOn) {
@@ -296,6 +297,7 @@
 				title={m.email_verification()}
 				description={$inputs.emailVerification.error ? verificationError : undefined}
 				consequence={verificationRequired ? m.config_verification_required_note() : undefined}
+				risk
 				disabledReason={verificationLocked ? m.config_needs_emails() : undefined}
 				icon={MailCheckIcon}
 				envOverride={envOverrides.has('emailVerification')}

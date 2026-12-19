@@ -69,7 +69,7 @@ func TestS3Helpers(t *testing.T) {
 		paths := []string{
 			"images/logo.png",
 			"application-assets/logo.svg",
-			"oidc-client-images/abc.png",
+			"client-images/abc.png",
 			"deeply/nested/file.bin",
 		}
 		prefixes := []string{"", "root", "data/uploads"}
@@ -119,4 +119,30 @@ func TestS3StorageOpenRange(t *testing.T) {
 	contents, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	assert.Equal(t, "3456", string(contents))
+}
+
+func TestS3StorageListStaysInsideFolder(t *testing.T) {
+	// The fake bucket records the prefix of each listing and returns no objects
+	var prefixes []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefixes = append(prefixes, r.URL.Query().Get("prefix"))
+		_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`))
+	}))
+	t.Cleanup(server.Close)
+
+	store, err := NewS3Storage(t.Context(), S3Config{
+		Bucket:          "bucket",
+		Region:          "us-east-1",
+		Endpoint:        server.URL,
+		AccessKeyID:     "key",
+		SecretAccessKey: "secret",
+		ForcePathStyle:  true,
+		Root:            "pocket-id",
+	})
+	require.NoError(t, err)
+
+	_, err = store.List(t.Context(), "/")
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteAll(t.Context(), FidoMetadataPrefix))
+	assert.Equal(t, []string{"pocket-id/", "pocket-id/fido/"}, prefixes)
 }

@@ -27,7 +27,7 @@ import (
 // This file is the only upgrade code in Pocket ID: when it finds such a database it takes that program from a file next to the Pocket ID binary or downloads it, and runs it only if it is the exact file pinned below
 
 const (
-	upgradeToolVersion = "v3.8.0"
+	upgradeToolVersion = "v3.12.0"
 
 	// upgradeToolMaxSize is far above the size of a released file, and a download cut off by it fails the checksum
 	upgradeToolMaxSize = 128 << 20
@@ -38,16 +38,16 @@ const (
 
 // upgradeToolChecksums holds the SHA-256 checksum of each released gzipped binary of upgradeToolVersion, keyed by GOOS/GOARCH
 var upgradeToolChecksums = map[string]string{
-	"darwin/amd64":  "f05b0d0a24138b9a28bdb11f9bfe22c40c2b6a050384b6fffc2d4f04e7099c50",
-	"darwin/arm64":  "d73313cdacbdd103c64bb0b549a59b8d0985f81c55e8d4e6f74632f6dbf2ed21",
-	"freebsd/amd64": "ad0496d7c2f6a9f258640196efe2ff69446b2747e7ff28f875281eae4fa0b335",
-	"freebsd/arm64": "5b7ad6834d6c50cf09dccdb857533b30168816443f46c9e75e893aadd6981562",
-	"linux/amd64":   "9daa88501595f8de040387fa27a53075dc3c04729cd89f51a72f654d86c963a5",
-	"linux/arm64":   "2dc27a710764bdccc92c45354b027af8d0b46effd9592cb0a9d38e2f25bd8a0b",
-	"openbsd/amd64": "425482d5f925e12f93d1206e3e681b36b2ff20a878ab2062207e661397b4f602",
-	"openbsd/arm64": "8da1d4fd91ee87b34ba5b06f01765f2955498f081bd4ecde5980a2239cb4fb70",
-	"windows/amd64": "7d337b04f8e028032e3ab97c72d26aeaa9aa33d47dc72d720d6dc1e12502f13b",
-	"windows/arm64": "2f06fa966b9be1fd0bb29cecf7cf2c93c03458318b8209b3c961af58c2e9f49c",
+	"darwin/amd64":  "990fa9a77065660dae1d41fa2fd1452c3c9033a63c25e52a98f938696dd29c97",
+	"darwin/arm64":  "dca10a3df0dcd775c1b23c2363aa98ac4a6485289f9c72c9e2efe4c8f2731370",
+	"freebsd/amd64": "26336d83496d2f496aa76516f3e0f440f71296fcd3f96fb5b179b45a4f31079a",
+	"freebsd/arm64": "6835a8a55c5749d45961c05a7adfefa33508e889d5b4729b7019e5d707c141a5",
+	"linux/amd64":   "ed5e6235364678566ac49930de890c99119a6681ca762f550915ba1345cb0864",
+	"linux/arm64":   "f660f649fb98888badd2670aa31b156510a8b40cc8a3a8ecefb3100ade855488",
+	"openbsd/amd64": "4fd7ed04d2f604f6aa4cf635d6cd742646523b119252d818a1e8e0f0238866a3",
+	"openbsd/arm64": "04da300a2426f04f07099854835f22de413d61ca1758f05fabbb406f2c4859df",
+	"windows/amd64": "d1f607744152c858887f24149ffdf80e8d21af674d15cb441806d08bb9322139",
+	"windows/arm64": "9c1161a0ebc6bfbec6a1994815b34603d1669278d7ff2d1f3f98e7c708e85300",
 }
 
 // upgradeLegacyDatabase runs the upgrade tool if the database was last used by Pocket ID v1 or v2
@@ -74,7 +74,6 @@ func upgradeLegacyDatabase(ctx context.Context, sqlDb *sql.DB) error {
 		return fmt.Errorf("failed to locate the Pocket ID binary: %w", err)
 	}
 	localPath := filepath.Join(filepath.Dir(executable), name+".gz")
-	manualRun := fmt.Sprintf("without internet access, download %s, put it at %s and start Pocket ID again", url, localPath)
 
 	// Load the tool into memory from that file or from GitHub, and keep it there unless it is the pinned file
 	compressed, err := os.ReadFile(localPath)
@@ -83,6 +82,11 @@ func upgradeLegacyDatabase(ctx context.Context, sqlDb *sql.DB) error {
 		slog.InfoContext(ctx, "The database was last used by an earlier major version of Pocket ID, using the tool that upgrades it from next to the Pocket ID binary", slog.String("path", localPath))
 		err = verifyChecksum(compressed, checksum)
 		if err != nil {
+			// Browsers sometimes unpack a downloaded .gz file but keep its name, so we check if it's zipped
+			if !bytes.HasPrefix(compressed, []byte{0x1f, 0x8b}) {
+				return fmt.Errorf("the Pocket ID upgrade tool at %s is not gzip-compressed, so it was likely unpacked after the download, for example by the browser; download %s with a tool such as curl, put it there unchanged and start Pocket ID again", localPath, url)
+			}
+
 			// The file was put there on purpose, so it is reported instead of being replaced by a download
 			return fmt.Errorf("the Pocket ID upgrade tool at %s is not version %s: %w", localPath, upgradeToolVersion, err)
 		}
@@ -90,7 +94,7 @@ func upgradeLegacyDatabase(ctx context.Context, sqlDb *sql.DB) error {
 		slog.InfoContext(ctx, "The database was last used by an earlier major version of Pocket ID, downloading the tool that upgrades it", slog.String("url", url))
 		compressed, err = downloadVerified(ctx, url, checksum)
 		if err != nil {
-			return fmt.Errorf("failed to download the Pocket ID upgrade tool %s: %w; %s", upgradeToolVersion, err, manualRun)
+			return fmt.Errorf("failed to download the Pocket ID upgrade tool %s: %w; without internet access, download %s, put it at %s and start Pocket ID again", upgradeToolVersion, err, url, localPath)
 		}
 	default:
 		return fmt.Errorf("failed to read the Pocket ID upgrade tool at %s: %w", localPath, err)
@@ -106,32 +110,53 @@ func upgradeLegacyDatabase(ctx context.Context, sqlDb *sql.DB) error {
 		return fmt.Errorf("failed to decompress the Pocket ID upgrade tool %s: %w", upgradeToolVersion, err)
 	}
 
-	// Write the verified binary to a directory only this user can access, so what runs is what was verified
-	dir, err := os.MkdirTemp("", "pocket-id-upgrade-")
+	// Run the tool from the temporary folder first, because in the image every user can write to it, whatever the cache folder's owner
+	// Hardened containers often mount it noexec, so the cache folder is the fallback
+	started, tempErr := runUpgradeTool(ctx, os.TempDir(), name, binary)
+	if started {
+		return tempErr
+	}
+	started, cacheErr := runUpgradeTool(ctx, common.EnvConfig.CachePath, name, binary)
+	if started {
+		return cacheErr
+	}
+	return fmt.Errorf("failed to run the Pocket ID upgrade tool %s from %s (%w) or from CACHE_PATH %s (%w); the user Pocket ID runs as must be able to write to one of them, and it must allow running programs, for example not be a noexec mount", upgradeToolVersion, os.TempDir(), tempErr, common.EnvConfig.CachePath, cacheErr)
+}
+
+// runUpgradeTool writes the verified binary to a new folder in parent that only this user can access, so what runs is what was verified, and runs it from there
+// started is true once the tool ran, after which running it from another folder could apply the upgrade twice
+func runUpgradeTool(ctx context.Context, parent string, name string, binary []byte) (started bool, err error) {
+	// Store the binary in a folder of its own, which is removed again when the tool is done
+	err = os.MkdirAll(parent, 0o700)
 	if err != nil {
-		return fmt.Errorf("failed to store the Pocket ID upgrade tool %s: %w; %s", upgradeToolVersion, err, manualRun)
+		return false, err
+	}
+	dir, err := os.MkdirTemp(parent, "pocket-id-upgrade-")
+	if err != nil {
+		return false, err
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, name)
 	err = os.WriteFile(path, binary, 0o700) //nolint:gosec // G306: the file must be executable
 	if err != nil {
-		return fmt.Errorf("failed to store the Pocket ID upgrade tool %s: %w; %s", upgradeToolVersion, err, manualRun)
+		return false, err
 	}
 
 	// Run the tool with the environment and working directory of this process, which is where it reads the same configuration from
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	err = cmd.Run()
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		// The tool ran and reported what went wrong, so running it by hand would not help
-		return fmt.Errorf("the Pocket ID upgrade tool %s failed: %w", upgradeToolVersion, err)
-	} else if err != nil {
-		return fmt.Errorf("failed to run the Pocket ID upgrade tool %s: %w; %s", upgradeToolVersion, err, manualRun)
+	err = cmd.Start()
+	if err != nil {
+		return false, err
 	}
 
-	return nil
+	// The tool reports what went wrong itself, so running it by hand would not help
+	err = cmd.Wait()
+	if err != nil {
+		return true, fmt.Errorf("the Pocket ID upgrade tool %s failed: %w", upgradeToolVersion, err)
+	}
+	return true, nil
 }
 
 // downloadVerified returns the content at the URL, but only if its SHA-256 checksum is the expected one

@@ -12,6 +12,7 @@ type ScimServiceProviderDTO struct {
 	Endpoint       string             `json:"endpoint"`
 	HasToken       bool               `json:"hasToken"`
 	SkipCertVerify bool               `json:"skipCertVerify"`
+	SkipGroups     bool               `json:"skipGroups"`
 	Disabled       bool               `json:"disabled"`
 	LastSyncedAt   *datatype.DateTime `json:"lastSyncedAt"`
 	CreatedAt      datatype.DateTime  `json:"createdAt"`
@@ -21,8 +22,9 @@ type ScimServiceProviderCreateDTO struct {
 	Endpoint string `json:"endpoint" binding:"required,url"`
 	// Token is a pointer so an update can keep the stored token when it's omitted and remove it when it's empty
 	Token          *string `json:"token"`
-	OidcClientID   string  `json:"oidcClientId" binding:"required"`
+	ClientID       string  `json:"clientId" binding:"required"`
 	SkipCertVerify bool    `json:"skipCertVerify"`
+	SkipGroups     bool    `json:"skipGroups"`
 	Disabled       bool    `json:"disabled"`
 }
 
@@ -42,6 +44,7 @@ type ScimName struct {
 
 type ScimEmail struct {
 	Value   string `json:"value"`
+	Type    string `json:"type,omitempty"`
 	Primary bool   `json:"primary,omitempty"`
 }
 

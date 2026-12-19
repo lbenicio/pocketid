@@ -108,6 +108,7 @@ func (a *SessionAuthenticator) Authenticate(c *gin.Context) (*authz.Principal, e
 		SessionID:            userSession.ID,
 		AuthenticationMethod: userSession.AuthenticationMethod,
 		AuthenticationTime:   userSession.CreatedAt,
+		SessionRemembered:    userSession.IdleTimeout == 0,
 		SudoUntil:            userSession.SudoUntil(),
 	}
 	err = restrictUnverified(c.Request.Context(), a.appConfig, &user, principal)
@@ -238,7 +239,7 @@ func (a *OAuthAuthenticator) Authenticate(c *gin.Context) (*authz.Principal, err
 
 	// Removing the user from the client's allowed groups doesn't revoke its tokens, so the restriction is checked like on the token endpoint
 	client, ok := accessRequest.GetClient().(oidc.Client)
-	if !ok || !oidc.IsUserGroupAllowedToAuthorize(user, client.OidcClient) {
+	if !ok || !oidc.IsUserGroupAllowedToAuthorize(user, client.Client) {
 		return nil, apperror.NotSignedIn()
 	}
 

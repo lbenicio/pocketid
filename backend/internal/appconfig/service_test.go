@@ -147,6 +147,12 @@ func TestService_NewService(t *testing.T) {
 				value:      "hello",
 				wantDetail: "must be an integer",
 			},
+			{
+				name:       "session duration out of range",
+				envName:    "SESSION_DURATION",
+				value:      "-1",
+				wantDetail: "must be between 1 and 525600 minutes",
+			},
 		}
 
 		for _, test := range tests {
@@ -231,9 +237,10 @@ func TestService_UpdateAppConfig(t *testing.T) {
 		require.NoError(t, err)
 
 		for key, value := range map[string]string{
-			"ldapAdminGroupName": "admins",
-			"smtpHost":           "smtp.attacker.example",
-			"cimdUrlAllowlist":   `["https://attacker.example/*"]`,
+			"ldapAdminGroupName":       "admins",
+			"smtpHost":                 "smtp.attacker.example",
+			"emailLoginCodesForAdmins": "true",
+			"cimdUrlAllowlist":         `["https://attacker.example/*"]`,
 		} {
 			_, err = svc.UpdateAppConfig(t.Context(), dto.MergePatch[AppConfigUpdateDto](map[string]any{key: value}), authz.Principal{})
 			require.True(t, apperror.IsCode(err, apperror.CodeForbidden), key)

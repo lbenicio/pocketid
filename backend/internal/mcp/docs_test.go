@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -54,7 +55,7 @@ func TestSearchDocsTool(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"pages": []docsPage{
-			{Slug: "advanced/mcp", Title: "MCP server", Description: "Connect AI assistants to Pocket ID.", Body: "## Set up\n\nAllow the client.\n"},
+			{Slug: "guides/mcp", Title: "MCP server", Description: "Connect AI assistants to Pocket ID.", Body: "## Set up\n\nAllow the client.\n"},
 		}})
 	}))
 	t.Cleanup(server.Close)
@@ -65,12 +66,14 @@ func TestSearchDocsTool(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, searchDocsOutput{Results: []docsResult{{
 		Page:    "MCP server",
-		URL:     "https://pocket-id.org/docs/advanced/mcp",
+		URL:     "https://pocket-id.org/docs/guides/mcp",
 		Content: "Connect AI assistants to Pocket ID.",
 	}}}, output)
 
 	_, err = index.search(t.Context(), Call{}, searchDocsInput{})
 	require.Error(t, err, "an empty query is rejected")
+	_, err = index.search(t.Context(), Call{}, searchDocsInput{Query: strings.Repeat("a ", 251)})
+	require.Error(t, err, "an overlong query is rejected")
 
 	t.Run("reports an unreachable website", func(t *testing.T) {
 		available = false

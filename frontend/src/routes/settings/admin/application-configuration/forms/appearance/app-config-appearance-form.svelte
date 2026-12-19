@@ -1,5 +1,7 @@
 <script lang="ts">
-	import PagedBanner from '#lib/components/paged-banner.svelte';
+	import AttentionBanner from '#lib/components/attention-banner.svelte';
+	import AuthorizeTiles from '#lib/components/auth/authorize-tiles.svelte';
+	import EnvOverrideLock from '#lib/components/env-override-lock.svelte';
 	import AppearancePreview from '#lib/components/appearance/appearance-preview.svelte';
 	import {
 		appearance,
@@ -9,8 +11,10 @@
 		fonts,
 		layouts,
 		radii,
+		signInLayouts,
 		type Font,
-		type Layout
+		type Layout,
+		type SignInLayout
 	} from '#lib/components/appearance/appearance.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
@@ -22,6 +26,7 @@
 	import { Switch } from '@pocket-id/ui/switch';
 	import { cn } from '@pocket-id/ui/utils';
 	import { RadioGroup } from 'bits-ui';
+	import { prefersReducedMotion } from 'svelte/motion';
 	import CheckIcon from '~icons/solar/check-circle-linear';
 	import LockIcon from '~icons/solar/lock-keyhole-minimalistic-bold-duotone';
 	import RestartIcon from '~icons/solar/restart-bold';
@@ -33,20 +38,29 @@
 
 	let {
 		envOverrides,
+		envFiles,
 		callback
 	}: {
 		envOverrides: Set<keyof AllAppConfig>;
+		envFiles: Record<string, string>;
 		callback: (appConfig: Partial<AllAppConfig>) => Promise<void>;
 	} = $props();
 
-	trackAppearance(callback);
+	trackAppearance(callback, envFiles);
 
 	const uid = $props.id();
 	const disabled = $derived($appConfigStore.uiConfigDisabled || envOverrides.has('appearance'));
 
 	const customFont = $derived(appearance.customFont);
 	const isDefault = $derived(deepEqual(appearance.value, defaultAppearance));
-	const shownFonts = $derived(customFont ? fonts : fonts.filter((f) => f.value !== 'custom'));
+	// FONT_PATH makes titles use its font, so it's the only one on offer
+	const shownFonts = $derived(
+		envFiles.FONT_PATH
+			? fonts.filter((f) => f.value === 'custom')
+			: customFont
+				? fonts
+				: fonts.filter((f) => f.value !== 'custom')
+	);
 
 	// The draft only declares the custom font while it uses it, so the custom tile keeps the font loaded on its own
 	$effect(() => {
@@ -54,6 +68,19 @@
 		const face = new FontFace('Uploaded Font', `url("${customFont.url}")`);
 		document.fonts.add(face);
 		return () => document.fonts.delete(face);
+	});
+
+	// The preview follows the draft rather than the saved appearance, unless the system asks for less motion
+	const previewMotion = $derived(appearance.value.animations && !prefersReducedMotion.current);
+
+	// The preview signs in over and over, so the tiles keep merging and coming apart
+	let previewAuthorized = $state(false);
+	$effect(() => {
+		const timer = setTimeout(
+			() => (previewAuthorized = !previewAuthorized),
+			previewAuthorized ? 2400 : 1600
+		);
+		return () => clearTimeout(timer);
 	});
 
 	function uploadFont(e: Event & { currentTarget: HTMLInputElement }) {
@@ -71,7 +98,7 @@
 <div class="flex w-full flex-col">
 	{#if envOverrides.has('appearance') && !$appConfigStore.uiConfigDisabled}
 		<div class="mb-6">
-			<PagedBanner
+			<AttentionBanner
 				items={[
 					{
 						tone: 'info',
@@ -143,15 +170,54 @@
 		<SurfacesSection class="max-lg:shadow-none lg:col-start-1 lg:row-start-2" {disabled} />
 	</div>
 
+	<PreviewSection title={m.appearance_sign_in_layout()} preview={signInPreview} {disabled}>
+		<RadioGroup.Root
+			aria-label={m.appearance_sign_in_layout()}
+			class="flex flex-col gap-2"
+			bind:value={
+				() => appearance.value.signInLayout,
+				(v) => (appearance.value.signInLayout = v as SignInLayout)
+			}
+		>
+			{#each signInLayouts as layout (layout.value)}
+				<RadioGroup.Item
+					value={layout.value}
+					aria-labelledby="{uid}-signin-{layout.value}"
+					aria-describedby="{uid}-signin-{layout.value}-description"
+					class={cn(tileClass, 'flex items-center gap-4 p-2.5 pe-4')}
+				>
+					{#snippet children({ checked })}
+						<AppearancePreview screen="signin" signInLayout={layout.value} class="w-24 shrink-0" />
+						<span class="flex min-w-0 flex-1 flex-col">
+							<span id="{uid}-signin-{layout.value}" class="text-control font-medium">
+								{layout.label()}
+							</span>
+							<span id="{uid}-signin-{layout.value}-description" class="text-caption text-fg-muted">
+								{layout.description()}
+							</span>
+						</span>
+						{@render check(checked)}
+					{/snippet}
+				</RadioGroup.Item>
+			{/each}
+		</RadioGroup.Root>
+	</PreviewSection>
+
 	<PreviewSection title={m.appearance_typography()} preview={typePreview} {disabled}>
 		<div class="flex flex-col gap-3">
-			<p id="{uid}-font" class="text-control text-fg font-medium">{m.appearance_title_font()}</p>
+			<p id="{uid}-font" class="text-control text-fg flex items-center gap-1 font-medium">
+				{m.appearance_title_font()}
+				{#if envFiles.FONT_PATH}
+					<EnvOverrideLock />
+				{/if}
+			</p>
 			<!-- The upload card always takes the last column, so every card is as wide as the ones below -->
 			<div class="grid grid-cols-3 gap-2">
 				<RadioGroup.Root
 					aria-labelledby="{uid}-font"
 					orientation="horizontal"
-					class={cn('grid gap-2', customFont ? 'col-span-2 grid-cols-2' : 'grid-cols-1')}
+					class={cn('grid gap-2', shownFonts.length > 1 ? 'col-span-2 grid-cols-2' : 'grid-cols-1')}
+					disabled={!!envFiles.FONT_PATH}
 					bind:value={
 						() => appearance.value.font.kind, (kind) => appearance.setFont(kind as Font['kind'])
 					}
@@ -167,25 +233,28 @@
 								>
 								{@const name = option.label ?? customFont?.name}
 								<span class="text-caption text-fg-muted w-full truncate" title={name}>{name}</span>
-								{@render check(checked, 'absolute top-3 right-3')}
+								{@render check(checked, 'absolute top-3 end-3')}
 							{/snippet}
 						</RadioGroup.Item>
 					{/each}
 				</RadioGroup.Root>
-				<label
-					class="border-border text-fg-muted hover:text-fg hover:bg-fill-row-hover has-focus-visible:outline-ring flex h-28 cursor-pointer flex-col justify-between rounded-md border border-dashed p-3.5 transition-colors duration-(--dur-fast) has-focus-visible:outline-2 has-focus-visible:outline-offset-2"
-				>
-					<input
-						type="file"
-						class="sr-only"
-						accept=".woff2,.woff,.ttf,.otf"
-						onchange={uploadFont}
-					/>
-					<UploadIcon class="size-5" />
-					<span class="text-caption text-fg font-medium"
-						>{customFont ? m.appearance_upload_another_font() : m.appearance_upload_font()}</span
+				<!-- A font set by FONT_PATH can't be replaced by an upload -->
+				{#if !envFiles.FONT_PATH}
+					<label
+						class="border-border text-fg-muted hover:text-fg hover:bg-fill-row-hover has-focus-visible:outline-ring flex h-28 cursor-pointer flex-col justify-between rounded-md border border-dashed p-3.5 transition-colors duration-(--dur-fast) has-focus-visible:outline-2 has-focus-visible:outline-offset-2"
 					>
-				</label>
+						<input
+							type="file"
+							class="sr-only"
+							accept=".woff2,.woff,.ttf,.otf"
+							onchange={uploadFont}
+						/>
+						<UploadIcon class="size-5" />
+						<span class="text-caption text-fg font-medium"
+							>{customFont ? m.appearance_upload_another_font() : m.appearance_upload_font()}</span
+						>
+					</label>
+				{/if}
 			</div>
 		</div>
 
@@ -211,7 +280,7 @@
 								style:font-size="{size.value + 6}px">Aa</span
 							>
 							<span class="text-control font-medium">{size.label()}</span>
-							{@render check(checked, 'absolute top-3 right-3')}
+							{@render check(checked, 'absolute top-3 end-3')}
 						{/snippet}
 					</RadioGroup.Item>
 				{/each}
@@ -237,11 +306,43 @@
 					{#snippet children({ checked })}
 						<span
 							aria-hidden="true"
-							class="border-fg size-6 border-t-2 border-l-2"
+							class="border-fg size-6 border-s-2 border-t-2"
 							style:border-top-left-radius="{option.value * 12}px"
 						></span>
 						<span class="text-control font-medium">{option.label()}</span>
-						{@render check(checked, 'absolute top-3 right-3')}
+						{@render check(checked, 'absolute top-3 end-3')}
+					{/snippet}
+				</RadioGroup.Item>
+			{/each}
+		</RadioGroup.Root>
+	</PreviewSection>
+
+	<PreviewSection title={m.appearance_animations()} preview={motionPreview} {disabled}>
+		<RadioGroup.Root
+			aria-label={m.appearance_animations()}
+			orientation="horizontal"
+			class="grid grid-cols-3 gap-2"
+			bind:value={
+				() => String(appearance.value.animations),
+				(v) => (appearance.value.animations = v === 'true')
+			}
+		>
+			{#each [{ value: true, label: m.on() }, { value: false, label: m.off() }] as option (option.value)}
+				<RadioGroup.Item
+					value={String(option.value)}
+					class={cn(tileClass, 'flex flex-col items-start gap-3 p-3.5')}
+				>
+					{#snippet children({ checked })}
+						<!-- A dot with a fading trail for motion, a dot alone for none -->
+						<span aria-hidden="true" class="flex h-6 items-center gap-1">
+							{#if option.value}
+								<span class="bg-fg size-1.5 rounded-full opacity-20"></span>
+								<span class="bg-fg size-2 rounded-full opacity-45"></span>
+							{/if}
+							<span class="bg-fg size-3 rounded-full"></span>
+						</span>
+						<span class="text-control font-medium">{option.label}</span>
+						{@render check(checked, 'absolute top-3 end-3')}
 					{/snippet}
 				</RadioGroup.Item>
 			{/each}
@@ -278,6 +379,27 @@
 				</div>
 			{/each}
 		</div>
+	</div>
+{/snippet}
+
+{#snippet signInPreview()}
+	<AppearancePreview screen="signin" />
+{/snippet}
+
+{#snippet motionPreview()}
+	<!-- Even while the saved appearance stops motion, the preview shows what turning it on looks like -->
+	<div class={cn('-mb-6', previewMotion && 'allow-motion')}>
+		<AuthorizeTiles
+			client={{
+				id: 'preview',
+				name: 'Grafana',
+				hasLogo: false,
+				hasDarkLogo: false,
+				clientType: 'standard'
+			}}
+			success={previewAuthorized}
+			motion={previewMotion}
+		/>
 	</div>
 {/snippet}
 

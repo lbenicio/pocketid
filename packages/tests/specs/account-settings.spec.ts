@@ -63,8 +63,8 @@ test('Failed account update remains dirty and can be retried', async ({ page }) 
 		failedUpdates++;
 		await route.fulfill({
 			status: 500,
-			contentType: 'application/json',
-			body: JSON.stringify({ error: 'Temporary account update failure' })
+			contentType: 'application/problem+json',
+			body: JSON.stringify({ detail: 'Temporary account update failure' })
 		});
 	});
 
@@ -153,7 +153,8 @@ smtpTest(
 	async ({ browser, baseURL, page, smtp }) => {
 		await setAppConfigValues(page.request, {
 			...smtp.config,
-			emailOneTimeAccessAsUnauthenticatedEnabled: 'true'
+			emailLoginCodes: 'enabled',
+			emailLoginCodesForAdmins: 'true'
 		});
 		await page.goto('/settings/account#preferences');
 
@@ -217,6 +218,19 @@ test('Add passkey to an account', async ({ page }) => {
 	await page.getByLabel('Name Passkey').getByRole('button', { name: 'Save' }).click();
 
 	await expect(page.getByText('Test Passkey', { exact: true })).toBeVisible();
+});
+
+test('Passkey endpoints document links to the passkeys of the account', async ({ page }) => {
+	const response = await page.request.get('/.well-known/passkey-endpoints');
+	expect(response.status()).toBe(200);
+	const { enroll, manage } = await response.json();
+
+	for (const link of [enroll, manage]) {
+		await page.goto(link);
+		await expect(
+			page.getByRole('tabpanel').getByRole('button', { name: 'Add Passkey' })
+		).toBeVisible();
+	}
 });
 
 test('Adding a device passkey fails when only security keys are allowed', async ({ page }) => {

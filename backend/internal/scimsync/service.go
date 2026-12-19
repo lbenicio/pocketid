@@ -39,6 +39,24 @@ const (
 	scimErrorBodyLimit      = 4 << 10 // 4KB
 	syncProviderConcurrency = 4
 
+	// scimBodyLimit caps what Pocket ID reads from all pages of one listing together
+	scimBodyLimit = 64 << 20 // 64MB
+
+	// scimPageSize is how many resources Pocket ID asks for per page of a listing
+	scimPageSize = 1000
+
+	// maxScimListedResources caps the resources of one listing, far above any directory Pocket ID syncs, because the byte budget alone admits millions of empty ones that take far more memory than their JSON
+	maxScimListedResources = 250_000
+
+	// scimResourceBodyLimit caps the provider's copy of a created user, which is kept for the whole sync
+	scimResourceBodyLimit = 1 << 20 // 1MB
+
+	// scimSyncTimeout caps how long one provider's sync may hold the sync actor's turn, because the provider decides how long its requests take
+	scimSyncTimeout = time.Hour
+
+	// scimListTimeout caps how long one listing may take, because a provider decides how many pages there are
+	scimListTimeout = 10 * time.Minute
+
 	// maxRetryDelay is the longest wait a rate-limiting provider may ask for before a request is retried
 	maxRetryDelay = time.Minute
 )
@@ -85,8 +103,8 @@ func (s *Service) GetServiceProvider(ctx context.Context, serviceProviderID stri
 func getServiceProvider(ctx context.Context, db *gorm.DB, serviceProviderID string) (ServiceProvider, error) {
 	var provider ServiceProvider
 	err := db.WithContext(ctx).
-		Preload("OidcClient").
-		Preload("OidcClient.AllowedUserGroups").
+		Preload("Client").
+		Preload("Client.AllowedUserGroups").
 		First(&provider, "id = ?", serviceProviderID).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -115,7 +133,7 @@ func (s *Service) ListEnabledServiceProviders(ctx context.Context) ([]ServicePro
 func (s *Service) GetServiceProviderByClient(ctx context.Context, clientID string) (ServiceProvider, error) {
 	var provider ServiceProvider
 	err := s.db.WithContext(ctx).
-		First(&provider, "oidc_client_id = ?", clientID).
+		First(&provider, "client_id = ?", clientID).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ServiceProvider{}, apperror.NotFound("SCIM service provider")
@@ -132,15 +150,16 @@ func (s *Service) CreateServiceProvider(ctx context.Context, input *ScimServiceP
 		tx.Rollback()
 	}()
 
-	err := ensureScimOIDCClientExists(ctx, tx, input.OidcClientID)
+	err := ensureScimClientExists(ctx, tx, input.ClientID)
 	if err != nil {
 		return ServiceProvider{}, err
 	}
 
 	provider := ServiceProvider{
 		Endpoint:       input.Endpoint,
-		OidcClientID:   input.OidcClientID,
+		ClientID:       input.ClientID,
 		SkipCertVerify: input.SkipCertVerify,
+		SkipGroups:     input.SkipGroups,
 		Disabled:       input.Disabled,
 	}
 	if input.Token != nil {
@@ -178,27 +197,29 @@ func (s *Service) UpdateServiceProvider(ctx context.Context, serviceProviderID s
 	}
 
 	// Compute the update from the locked provider without its stored token, so a PATCH that changes the endpoint has to send the token again like a PUT
-	input, err := update(ScimServiceProviderCreateDTO{Endpoint: provider.Endpoint, OidcClientID: provider.OidcClientID, SkipCertVerify: provider.SkipCertVerify, Disabled: provider.Disabled})
+	input, err := update(ScimServiceProviderCreateDTO{Endpoint: provider.Endpoint, ClientID: provider.ClientID, SkipCertVerify: provider.SkipCertVerify, SkipGroups: provider.SkipGroups, Disabled: provider.Disabled})
 	if err != nil {
 		return ServiceProvider{}, err
 	}
 
-	err = ensureScimOIDCClientExists(ctx, tx, input.OidcClientID)
+	err = ensureScimClientExists(ctx, tx, input.ClientID)
 	if err != nil {
 		return ServiceProvider{}, err
 	}
 
-	// Keeping the stored token for a new endpoint would let anyone with write access send it to a server they control
-	if input.Token == nil && provider.Token != "" && input.Endpoint != provider.Endpoint {
-		return ServiceProvider{}, apperror.ValidationMessage("Enter the token again when you change the endpoint")
+	// Keeping the stored token for a new endpoint, or without certificate checks, would let anyone with write access send it to a server they control
+	sendsTokenElsewhere := input.Endpoint != provider.Endpoint || (input.SkipCertVerify && !provider.SkipCertVerify)
+	if input.Token == nil && provider.Token != "" && sendsTokenElsewhere {
+		return ServiceProvider{}, apperror.ValidationMessage("Enter the token again when you change the endpoint or turn off certificate checks")
 	}
 
 	provider.Endpoint = input.Endpoint
 	if input.Token != nil {
 		provider.Token = datatype.EncryptedString(*input.Token)
 	}
-	provider.OidcClientID = input.OidcClientID
+	provider.ClientID = input.ClientID
 	provider.SkipCertVerify = input.SkipCertVerify
+	provider.SkipGroups = input.SkipGroups
 	provider.Disabled = input.Disabled
 
 	err = tx.WithContext(ctx).Save(&provider).Error
@@ -214,14 +235,14 @@ func (s *Service) UpdateServiceProvider(ctx context.Context, serviceProviderID s
 	return provider, nil
 }
 
-func ensureScimOIDCClientExists(ctx context.Context, db *gorm.DB, clientID string) error {
-	var client model.OidcClient
+func ensureScimClientExists(ctx context.Context, db *gorm.DB, clientID string) error {
+	var client model.Client
 	err := db.WithContext(ctx).
 		Select("id").
 		First(&client, "id = ?", clientID).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return apperror.NotFound("OIDC client")
+		return apperror.NotFound("Client")
 	}
 
 	return err
@@ -252,6 +273,8 @@ func (s *Service) SyncAll(ctx context.Context) error {
 
 func (s *Service) SyncServiceProvider(ctx context.Context, serviceProviderID string) error {
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, scimSyncTimeout)
+	defer cancel()
 
 	// The configuration decides which accounts are waiting for their email to be verified
 	cfg, err := s.appConfig.GetConfig(ctx)
@@ -267,27 +290,31 @@ func (s *Service) SyncServiceProvider(ctx context.Context, serviceProviderID str
 	provider := snapshot.provider
 
 	// Provisioning pauses while the client is disabled, so archiving an app neither deprovisions its users nor keeps calling an endpoint that may be gone
-	if provider.OidcClient.Disabled {
-		slog.InfoContext(ctx, "Skipping SCIM sync because the OIDC client is disabled",
+	if provider.Client.Disabled {
+		slog.InfoContext(ctx, "Skipping SCIM sync because the client is disabled",
 			slog.String("provider_id", provider.ID),
-			slog.String("oidc_client_id", provider.OidcClientID),
+			slog.String("client_id", provider.ClientID),
 		)
 		return nil
 	}
 
 	slog.InfoContext(ctx, "Syncing SCIM service provider",
 		slog.String("provider_id", provider.ID),
-		slog.String("oidc_client_id", provider.OidcClientID),
+		slog.String("client_id", provider.ClientID),
 	)
 
 	// Load users and groups that already exist in the SCIM provider
+	// A provider that only accepts users answers every group request with an error, so its groups are never requested
 	userResources, err := listScimResources[ScimUser](s, ctx, provider, "/Users")
 	if err != nil {
 		return err
 	}
-	groupResources, err := listScimResources[ScimGroup](s, ctx, provider, "/Groups")
-	if err != nil {
-		return err
+	var groupResources ScimListResponse[ScimGroup]
+	if !provider.SkipGroups {
+		groupResources, err = listScimResources[ScimGroup](s, ctx, provider, "/Groups")
+		if err != nil {
+			return err
+		}
 	}
 
 	var errs []error
@@ -298,9 +325,12 @@ func (s *Service) SyncServiceProvider(ctx context.Context, serviceProviderID str
 		errs = append(errs, err)
 	}
 
-	groupStats, err := s.syncGroups(ctx, provider, snapshot.groups, snapshot.groupMembers, groupResources.Resources, userResources.Resources)
-	if err != nil {
-		errs = append(errs, err)
+	var groupStats scimSyncStats
+	if !provider.SkipGroups {
+		groupStats, err = s.syncGroups(ctx, provider, snapshot.groups, snapshot.groupMembers, groupResources.Resources, userResources.Resources)
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -365,18 +395,18 @@ func (s *Service) loadSyncSnapshot(ctx context.Context, serviceProviderID string
 					return err
 				}
 
-				allowedGroupIDs := groupIDs(snapshot.provider.OidcClient.AllowedUserGroups)
-				snapshot.groups, err = groupsForClient(ctx, tx, snapshot.provider.OidcClient, allowedGroupIDs)
+				allowedGroupIDs := groupIDs(snapshot.provider.Client.AllowedUserGroups)
+				snapshot.groups, err = groupsForClient(ctx, tx, snapshot.provider.Client, allowedGroupIDs)
 				if err != nil {
 					return err
 				}
 
-				snapshot.groupMembers, err = groupMembersForClient(ctx, tx, snapshot.provider.OidcClient, allowedGroupIDs)
+				snapshot.groupMembers, err = groupMembersForClient(ctx, tx, snapshot.provider.Client, allowedGroupIDs)
 				if err != nil {
 					return err
 				}
 
-				snapshot.users, err = usersForClient(ctx, tx, snapshot.provider.OidcClient, allowedGroupIDs)
+				snapshot.users, err = usersForClient(ctx, tx, snapshot.provider.Client, allowedGroupIDs)
 				return err
 			},
 			syncSnapshotTxOptions(s.db.Name()),
@@ -544,6 +574,7 @@ func (s *Service) syncUser(ctx context.Context, cfg *appconfig.AppConfigModel, p
 	if user.Email != nil {
 		payload.Emails = []ScimEmail{{
 			Value:   *user.Email,
+			Type:    "work",
 			Primary: true,
 		}}
 	}
@@ -565,16 +596,16 @@ func (s *Service) syncUser(ctx context.Context, cfg *appconfig.AppConfigModel, p
 		}
 
 		path := "/Users/" + url.PathEscape(userResource.GetID())
-		userResource, err := updateScimResource(s, ctx, provider, path, payload)
+		err := s.writeScimResource(ctx, provider, http.MethodPut, path, payload)
 		if err != nil {
 			return scimActionNone, nil, err
 		}
 
-		return scimActionUpdated, userResource, nil
+		return scimActionUpdated, nil, nil
 	}
 
 	// Otherwise, create a new SCIM user
-	userResource, err := createScimResource(s, ctx, provider, "/Users", payload)
+	userResource, err := s.createScimUser(ctx, provider, payload)
 	if err != nil {
 		return scimActionNone, nil, err
 	}
@@ -610,7 +641,7 @@ func (s *Service) syncGroup(ctx context.Context, provider ServiceProvider, group
 		}
 
 		path := "/Groups/" + url.PathEscape(groupResource.GetID())
-		_, err := updateScimResource(s, ctx, provider, path, groupPayload)
+		err := s.writeScimResource(ctx, provider, http.MethodPut, path, groupPayload)
 		if err != nil {
 			return scimActionNone, err
 		}
@@ -619,7 +650,7 @@ func (s *Service) syncGroup(ctx context.Context, provider ServiceProvider, group
 	}
 
 	// Otherwise, create a new SCIM group
-	_, err := createScimResource(s, ctx, provider, "/Groups", groupPayload)
+	err := s.writeScimResource(ctx, provider, http.MethodPost, "/Groups", groupPayload)
 	if err != nil {
 		return scimActionNone, err
 	}
@@ -637,11 +668,14 @@ func scimUserUpToDate(remote ScimUser, payload ScimUser) bool {
 		payloadName = *payload.Name
 	}
 
+	// The email type isn't compared, so a provider that stores another one isn't sent the same user on every sync
 	return remote.UserName == payload.UserName &&
 		remoteName == payloadName &&
 		remote.Display == payload.Display &&
 		remote.Active == payload.Active &&
-		slices.Equal(remote.Emails, payload.Emails)
+		slices.EqualFunc(remote.Emails, payload.Emails, func(a, b ScimEmail) bool {
+			return a.Value == b.Value && a.Primary == b.Primary
+		})
 }
 
 // scimGroupUpToDate reports whether the provider's copy of a group already has the name and the members the payload would write
@@ -670,7 +704,7 @@ func groupIDs(groups []model.UserGroup) []string {
 	return ids
 }
 
-func groupsForClient(ctx context.Context, db *gorm.DB, client model.OidcClient, allowedGroupIDs []string) ([]model.UserGroup, error) {
+func groupsForClient(ctx context.Context, db *gorm.DB, client model.Client, allowedGroupIDs []string) ([]model.UserGroup, error) {
 	var groups []model.UserGroup
 
 	query := db.WithContext(ctx).Model(&model.UserGroup{})
@@ -688,7 +722,7 @@ func groupsForClient(ctx context.Context, db *gorm.DB, client model.OidcClient, 
 	return groups, nil
 }
 
-func usersForClient(ctx context.Context, db *gorm.DB, client model.OidcClient, allowedGroupIDs []string) ([]model.User, error) {
+func usersForClient(ctx context.Context, db *gorm.DB, client model.Client, allowedGroupIDs []string) ([]model.User, error) {
 	var users []model.User
 
 	query := db.WithContext(ctx).Model(&model.User{})
@@ -712,7 +746,7 @@ func usersForClient(ctx context.Context, db *gorm.DB, client model.OidcClient, a
 
 // groupMembersForClient returns the IDs of each group's users by group ID
 // It reads the membership table itself, because a preload binds one SQL variable per loaded row and fails once a client has more users than the database allows variables
-func groupMembersForClient(ctx context.Context, db *gorm.DB, client model.OidcClient, allowedGroupIDs []string) (map[string][]string, error) {
+func groupMembersForClient(ctx context.Context, db *gorm.DB, client model.Client, allowedGroupIDs []string) (map[string][]string, error) {
 	query := db.WithContext(ctx).Table("user_groups_users")
 	if client.IsGroupRestricted {
 		query = query.Where("user_group_id IN ?", allowedGroupIDs)
@@ -744,55 +778,72 @@ func getResourceByExternalID[T ScimResource](externalID string, resource []T) *T
 }
 
 func listScimResources[T any](s *Service, ctx context.Context, provider ServiceProvider, path string) (result ScimListResponse[T], err error) {
+	// Bound the listing in time and size, so a provider that keeps reporting more results can neither hold the sync forever nor exhaust memory
+	ctx, cancel := context.WithTimeout(ctx, scimListTimeout)
+	defer cancel()
+	body := &io.LimitedReader{N: scimBodyLimit}
+
+	// Use SCIM pagination to avoid missing resources on large providers
 	startIndex := 1
-	count := 1000
-
 	for {
-		// Use SCIM pagination to avoid missing resources on large providers
-		queryParams := map[string]string{
-			"startIndex": strconv.Itoa(startIndex),
-			"count":      strconv.Itoa(count),
-		}
-
-		resp, err := s.scimRequest(ctx, provider, http.MethodGet, path, nil, queryParams)
+		page, err := fetchScimListPage[T](s, ctx, provider, path, startIndex, body)
 		if err != nil {
 			return ScimListResponse[T]{}, err
 		}
 
-		err = ensureScimStatus(ctx, resp, provider, http.StatusOK)
-		if err != nil {
-			return ScimListResponse[T]{}, err
-		}
-
-		var page ScimListResponse[T]
-		err = json.NewDecoder(resp.Body).Decode(&page)
-		if err != nil {
-			return ScimListResponse[T]{}, fmt.Errorf("failed to decode SCIM list response: %w", err)
-		}
-
-		resp.Body.Close()
-
-		// Initialize metadata only once
-		if result.TotalResults == 0 {
+		// The total of the first page is the one that counts, so a provider can't extend the listing by raising it on later pages
+		if startIndex == 1 {
 			result.TotalResults = page.TotalResults
 		}
-
+		if len(page.Resources) > scimPageSize {
+			return ScimListResponse[T]{}, fmt.Errorf("SCIM provider returned %d resources on a page of %d", len(page.Resources), scimPageSize)
+		}
 		result.Resources = append(result.Resources, page.Resources...)
-
-		// If we've fetched everything, stop
-		if len(result.Resources) >= page.TotalResults || len(page.Resources) == 0 {
+		if len(result.Resources) > maxScimListedResources {
+			return ScimListResponse[T]{}, fmt.Errorf("SCIM listing exceeds %d resources", maxScimListedResources)
+		}
+		if len(result.Resources) >= result.TotalResults || len(page.Resources) == 0 {
 			break
 		}
 
-		startIndex += page.ItemsPerPage
+		// Advance by what the page held, since itemsPerPage is optional
+		startIndex += len(page.Resources)
 	}
 
-	result.ItemsPerPage = len(result.Resources)
 	return result, nil
 }
 
-func createScimResource[T ScimResource](s *Service, ctx context.Context, provider ServiceProvider, path string, payload T) (*T, error) {
-	resp, err := s.scimRequest(ctx, provider, http.MethodPost, path, payload, nil)
+// fetchScimListPage requests the page of a listing that starts at startIndex and reads it from body, the budget the whole listing shares
+func fetchScimListPage[T any](s *Service, ctx context.Context, provider ServiceProvider, path string, startIndex int, body *io.LimitedReader) (page ScimListResponse[T], err error) {
+	queryParams := map[string]string{
+		"startIndex": strconv.Itoa(startIndex),
+		"count":      strconv.Itoa(scimPageSize),
+	}
+	resp, err := s.scimRequest(ctx, provider, http.MethodGet, path, nil, queryParams)
+	if err != nil {
+		return page, err
+	}
+	defer resp.Body.Close()
+
+	err = ensureScimStatus(ctx, resp, provider, http.StatusOK)
+	if err != nil {
+		return page, err
+	}
+
+	body.R = resp.Body
+	err = json.NewDecoder(body).Decode(&page)
+	if err != nil && body.N == 0 {
+		return page, fmt.Errorf("SCIM listing exceeds %d bytes", scimBodyLimit)
+	}
+	if err != nil {
+		return page, fmt.Errorf("failed to decode SCIM list response: %w", err)
+	}
+	return page, nil
+}
+
+// createScimUser creates a user and returns the provider's copy, whose ID the group memberships of this sync refer to
+func (s *Service) createScimUser(ctx context.Context, provider ServiceProvider, payload ScimUser) (*ScimUser, error) {
+	resp, err := s.scimRequest(ctx, provider, http.MethodPost, "/Users", payload, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -803,8 +854,8 @@ func createScimResource[T ScimResource](s *Service, ctx context.Context, provide
 		return nil, err
 	}
 
-	var resource T
-	err = json.NewDecoder(resp.Body).Decode(&resource)
+	var resource ScimUser
+	err = json.NewDecoder(io.LimitReader(resp.Body, scimResourceBodyLimit)).Decode(&resource)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode SCIM create response: %w", err)
 	}
@@ -812,25 +863,15 @@ func createScimResource[T ScimResource](s *Service, ctx context.Context, provide
 	return &resource, nil
 }
 
-func updateScimResource[T ScimResource](s *Service, ctx context.Context, provider ServiceProvider, path string, payload T) (*T, error) {
-	resp, err := s.scimRequest(ctx, provider, http.MethodPut, path, payload, nil)
+// writeScimResource creates or replaces a resource without reading the provider's copy of it, which nothing uses
+func (s *Service) writeScimResource(ctx context.Context, provider ServiceProvider, method, path string, payload any) error {
+	resp, err := s.scimRequest(ctx, provider, method, path, payload, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
-	err = ensureScimStatus(ctx, resp, provider, http.StatusOK, http.StatusCreated)
-	if err != nil {
-		return nil, err
-	}
-
-	var resource T
-	err = json.NewDecoder(resp.Body).Decode(&resource)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode SCIM update response: %w", err)
-	}
-
-	return &resource, nil
+	return ensureScimStatus(ctx, resp, provider, http.StatusOK, http.StatusCreated)
 }
 
 func (s *Service) deleteScimResource(ctx context.Context, provider ServiceProvider, path string) error {

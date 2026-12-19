@@ -39,7 +39,7 @@ type scimSyncFixture struct {
 	service   *Service
 	transport *mockSCIMTransport
 	config    *appconfig.AppConfigModel
-	client    model.OidcClient
+	client    model.Client
 	provider  ServiceProvider
 }
 
@@ -48,8 +48,8 @@ func newSCIMSyncFixture(t *testing.T, restricted bool) *scimSyncFixture {
 
 	db := testutils.NewDatabaseForTest(t)
 	providerToken := t.Name()
-	client := model.OidcClient{
-		Base:              model.Base{ID: "oidc-client"},
+	client := model.Client{
+		Base:              model.Base{ID: "client"},
 		Name:              "SCIM client",
 		IsGroupRestricted: restricted,
 	}
@@ -57,10 +57,10 @@ func newSCIMSyncFixture(t *testing.T, restricted bool) *scimSyncFixture {
 	require.NoError(t, err)
 
 	provider := ServiceProvider{
-		Base:         model.Base{ID: "scim-provider"},
-		Endpoint:     mockSCIMEndpoint,
-		Token:        datatype.EncryptedString(providerToken),
-		OidcClientID: client.ID,
+		Base:     model.Base{ID: "scim-provider"},
+		Endpoint: mockSCIMEndpoint,
+		Token:    datatype.EncryptedString(providerToken),
+		ClientID: client.ID,
 	}
 	err = db.Create(&provider).Error
 	require.NoError(t, err)
@@ -150,7 +150,7 @@ func TestSyncCreatesCompliantUsersBeforeGroups(t *testing.T) {
 	assert.Equal(t, "Example", remoteAlice.Name.FamilyName)
 	assert.Equal(t, alice.DisplayName, remoteAlice.Display)
 	assert.True(t, remoteAlice.Active)
-	require.Equal(t, []ScimEmail{{Value: aliceEmail, Primary: true}}, remoteAlice.Emails)
+	require.Equal(t, []ScimEmail{{Value: aliceEmail, Type: "work", Primary: true}}, remoteAlice.Emails)
 
 	remoteBob := resourceByExternalID(bob.ID, users)
 	require.NotNil(t, remoteBob)
@@ -184,6 +184,23 @@ func TestSyncSkipsDisabledClient(t *testing.T) {
 	fixture.requireLastSynced(t, false)
 }
 
+func TestSyncSkipsGroups(t *testing.T) {
+	fixture := newSCIMSyncFixture(t, false)
+	alice := fixture.createUser(t, "user-alice", "alice", nil, false)
+	fixture.createGroup(t, "group-engineering", "engineering", alice)
+	fixture.transport.groups["remote-group"] = ScimGroup{ScimResourceData: ScimResourceData{ID: "remote-group", ExternalID: "group-removed"}}
+	require.NoError(t, fixture.db.Model(&fixture.provider).Update("skip_groups", true).Error)
+
+	require.NoError(t, fixture.service.SyncServiceProvider(t.Context(), fixture.provider.ID))
+
+	// The provider may not know the Groups resource type at all, so even listing them would fail the sync
+	require.Len(t, fixture.transport.usersSnapshot(), 1)
+	for _, request := range fixture.transport.requestsSnapshot() {
+		assert.NotContains(t, request.path, "/Groups")
+	}
+	fixture.requireLastSynced(t, true)
+}
+
 func TestSyncUpdatesExistingUsersAndGroupsWithPUT(t *testing.T) {
 	fixture := newSCIMSyncFixture(t, false)
 	email := "updated@example.com"
@@ -208,7 +225,7 @@ func TestSyncUpdatesExistingUsersAndGroupsWithPUT(t *testing.T) {
 	assert.Equal(t, user.Username, remoteUser.UserName)
 	assert.Equal(t, user.DisplayName, remoteUser.Display)
 	assert.True(t, remoteUser.Active)
-	require.Equal(t, []ScimEmail{{Value: email, Primary: true}}, remoteUser.Emails)
+	require.Equal(t, []ScimEmail{{Value: email, Type: "work", Primary: true}}, remoteUser.Emails)
 
 	remoteGroup := fixture.transport.group("remote-group")
 	require.NotNil(t, remoteGroup)
@@ -326,7 +343,8 @@ func TestSyncRestrictedClientDeletesDisallowedResources(t *testing.T) {
 
 func TestSyncSkipsUpToDateResourcesAndPaginates(t *testing.T) {
 	fixture := newSCIMSyncFixture(t, false)
-	alice := fixture.createUser(t, "user-alice", "alice", nil, false)
+	aliceEmail := "alice@example.com"
+	alice := fixture.createUser(t, "user-alice", "alice", &aliceEmail, false)
 	bob := fixture.createUser(t, "user-bob", "bob", nil, false)
 	group := fixture.createGroup(t, "group-team", "team", alice, bob)
 	remoteModified := time.Now().Add(time.Hour)
@@ -338,6 +356,8 @@ func TestSyncSkipsUpToDateResourcesAndPaginates(t *testing.T) {
 		Name:             &ScimName{GivenName: alice.FirstName, FamilyName: alice.LastName},
 		Display:          alice.DisplayName,
 		Active:           true,
+		// A provider may store the address under another type than the one it was sent with
+		Emails: []ScimEmail{{Value: aliceEmail, Type: "other", Primary: true}},
 	})
 	fixture.transport.seedUser(ScimUser{
 		ScimResourceData: remoteResourceData("remote-bob", bob.ID, scimUserSchema, "User", remoteModified),
@@ -1082,4 +1102,83 @@ func TestSyncClearsEmptiedGroup(t *testing.T) {
 			assert.Empty(t, fixture.transport.group("remote-group").Members)
 		})
 	}
+}
+
+type scimTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f scimTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// itemsPerPage is optional, so pages must be advanced by the resources they held
+func TestListScimResourcesWithoutItemsPerPage(t *testing.T) {
+	fixture := newSCIMSyncFixture(t, false)
+	fixture.transport.pageSize = 1
+	fixture.transport.seedUser(ScimUser{ScimResourceData: ScimResourceData{ID: "remote-alice"}, UserName: "alice"})
+	fixture.transport.seedUser(ScimUser{ScimResourceData: ScimResourceData{ID: "remote-bob"}, UserName: "bob"})
+	fixture.service.httpClient = &http.Client{Transport: scimTransportFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := fixture.transport.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		var page map[string]any
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		if err != nil {
+			return nil, err
+		}
+		delete(page, "itemsPerPage")
+		return mockSCIMJSONResponse(req, resp.StatusCode, page), nil
+	})}
+
+	users, err := listScimResources[ScimUser](fixture.service, t.Context(), fixture.provider, "/Users")
+	require.NoError(t, err)
+
+	userNames := make([]string, 0, len(users.Resources))
+	for _, user := range users.Resources {
+		userNames = append(userNames, user.UserName)
+	}
+	assert.ElementsMatch(t, []string{"alice", "bob"}, userNames)
+}
+
+// A provider that keeps reporting more results must not page forever or exhaust memory
+func TestListScimResourcesStopsAtBodyLimit(t *testing.T) {
+	fixture := newSCIMSyncFixture(t, false)
+	padding := strings.Repeat("x", 1<<20)
+	requests := 0
+	fixture.service.httpClient = &http.Client{Transport: scimTransportFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return mockSCIMJSONResponse(req, http.StatusOK, ScimListResponse[ScimUser]{
+			Resources:    []ScimUser{{ScimResourceData: ScimResourceData{ID: "remote-user"}, UserName: "user", Display: padding}},
+			TotalResults: 1_000_000_000,
+		}), nil
+	})}
+
+	_, err := listScimResources[ScimUser](fixture.service, t.Context(), fixture.provider, "/Users")
+	require.ErrorContains(t, err, "SCIM listing exceeds")
+	assert.LessOrEqual(t, requests, scimBodyLimit>>20+1)
+}
+
+// Empty resources cost far more memory than their JSON, so the byte budget alone doesn't bound a listing
+func TestListScimResourcesCapsResourceCount(t *testing.T) {
+	list := func(t *testing.T, pageSize int) error {
+		fixture := newSCIMSyncFixture(t, false)
+		fixture.service.httpClient = &http.Client{Transport: scimTransportFunc(func(req *http.Request) (*http.Response, error) {
+			return mockSCIMJSONResponse(req, http.StatusOK, ScimListResponse[ScimUser]{
+				Resources:    make([]ScimUser, pageSize),
+				TotalResults: 1_000_000_000,
+			}), nil
+		})}
+		_, err := listScimResources[ScimUser](fixture.service, t.Context(), fixture.provider, "/Users")
+		return err
+	}
+
+	t.Run("rejects a page larger than requested", func(t *testing.T) {
+		require.ErrorContains(t, list(t, scimPageSize+1), "resources on a page")
+	})
+
+	t.Run("rejects a listing with too many resources", func(t *testing.T) {
+		require.ErrorContains(t, list(t, scimPageSize), "SCIM listing exceeds 250000 resources")
+	})
 }

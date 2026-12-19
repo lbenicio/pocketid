@@ -2,6 +2,7 @@
 	"$schema": "https://inlang.com/schema/project-settings",
 	"baseLocale": "en",
 	"locales": [
+		"ar",
 		"ca",
 		"cs",
 		"da",
@@ -11,6 +12,7 @@
 		"et",
 		"fi",
 		"fr",
+		"hr",
 		"hu",
 		"it",
 		"ja",
@@ -22,6 +24,7 @@
 		"pt",
 		"pt-BR",
 		"ru",
+		"sl",
 		"sv",
 		"tr",
 		"uk",

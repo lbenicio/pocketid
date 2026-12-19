@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,11 +56,11 @@ func TestAuthorizationServiceAuthorizeLogsClientAuthorization(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -87,7 +88,7 @@ func TestAuthorizationServiceRejectsCustomScopeWithoutResource(t *testing.T) {
 		clientID = "test-client"
 	)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 
 	// A custom permission requested with no resource must be rejected at the
 	// authorize endpoint, not displayed on the consent screen.
@@ -119,7 +120,7 @@ func TestAuthorizationServiceCollapsesResourceErrorsBeforeAuthentication(t *test
 	authorizeWithResource := func(t *testing.T, apiAccess APIAccessProvider, resource string) error {
 		t.Helper()
 		db := testutils.NewDatabaseForTest(t)
-		require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+		require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 		service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, apiAccess)
 
 		requester := newTestAuthorizeRequesterWithForm("resource-probe", clientID, url.Values{"resource": {resource}})
@@ -165,7 +166,7 @@ func TestAuthorizationServiceConsentStepLogsNewClientAuthorization(t *testing.T)
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -203,7 +204,7 @@ func TestAuthorizationServiceConsentStepGrantsOnlyApprovedScopes(t *testing.T) {
 	}))
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:            model.Base{ID: interactionID},
 		Scopes:          datatype.StringList{"openid", "email", "users.read", "users.write"},
@@ -225,7 +226,7 @@ func TestAuthorizationServiceConsentStepGrantsOnlyApprovedScopes(t *testing.T) {
 	require.Equal(t, "openid email users.read", interactionSession.Parameters["scope"])
 
 	// Consent is only recorded for the approved scopes
-	var authorizedClient model.UserAuthorizedOidcClient
+	var authorizedClient model.UserAuthorizedClient
 	require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", userID, clientID).Error)
 	require.Contains(t, authorizedClient.Scope, consentScopeKey(api, "users.read"))
 	require.NotContains(t, authorizedClient.Scope, consentScopeKey(api, "users.write"))
@@ -270,7 +271,7 @@ func TestAuthorizationServiceHidesScopesTheUserCantHold(t *testing.T) {
 	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, apiAccess)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:            model.Base{ID: interactionID},
 		Scopes:          datatype.StringList{"openid", "users:read", "users:write"},
@@ -288,7 +289,7 @@ func TestAuthorizationServiceHidesScopesTheUserCantHold(t *testing.T) {
 	_, err = service.completeInteractionStep(t.Context(), interactionID, userID, "test-session", interactionStepConsent, nil, "", time.Now().UTC(), requestMeta{})
 	require.NoError(t, err)
 
-	var authorizedClient model.UserAuthorizedOidcClient
+	var authorizedClient model.UserAuthorizedClient
 	require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", userID, clientID).Error)
 	require.NotContains(t, authorizedClient.Scope, consentScopeKey(api, "users:write"))
 
@@ -316,7 +317,7 @@ func TestAuthorizationServiceConsentStepRejectsUnrequestedScopes(t *testing.T) {
 	)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:            model.Base{ID: interactionID},
 		Scopes:          datatype.StringList{"openid", "email"},
@@ -335,7 +336,7 @@ func TestAuthorizationServiceConsentStepRejectsUnrequestedScopes(t *testing.T) {
 	require.NoError(t, db.First(&interactionSession, "id = ?", interactionID).Error)
 	require.True(t, interactionSession.ConsentRequired)
 	require.Equal(t, datatype.StringList{"openid", "email"}, interactionSession.Scopes)
-	require.ErrorIs(t, db.First(&model.UserAuthorizedOidcClient{}, "user_id = ? AND client_id = ?", userID, clientID).Error, gorm.ErrRecordNotFound)
+	require.ErrorIs(t, db.First(&model.UserAuthorizedClient{}, "user_id = ? AND client_id = ?", userID, clientID).Error, gorm.ErrRecordNotFound)
 }
 
 func TestNarrowInteractionScopes(t *testing.T) {
@@ -384,7 +385,7 @@ func TestAuthorizationServiceConcurrentConsents(t *testing.T) {
 	testutils.ForEachDatabase(t, func(t *testing.T, db *gorm.DB) {
 		user := model.User{Username: "test-user"}
 		require.NoError(t, db.Create(&user).Error)
-		client := model.OidcClient{Name: "Test Client"}
+		client := model.Client{Name: "Test Client"}
 		require.NoError(t, db.Create(&client).Error)
 		service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, &fakeAuditLogger{}, userAccess(nil))
 
@@ -401,7 +402,7 @@ func TestAuthorizationServiceConcurrentConsents(t *testing.T) {
 		wg.Wait()
 		require.NoError(t, errors.Join(errs...))
 
-		var authorizedClient model.UserAuthorizedOidcClient
+		var authorizedClient model.UserAuthorizedClient
 		require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", user.ID, client.ID).Error)
 		require.ElementsMatch(t, scopes, authorizedClient.Scope)
 	})
@@ -425,7 +426,7 @@ func TestAuthorizationServiceConsentMergesAudienceQualifiedScopeKeys(t *testing.
 	}))
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -441,7 +442,7 @@ func TestAuthorizationServiceConsentMergesAudienceQualifiedScopeKeys(t *testing.
 	require.NoError(t, err)
 	require.False(t, hasAlreadyAuthorized)
 
-	var authorizedClient model.UserAuthorizedOidcClient
+	var authorizedClient model.UserAuthorizedClient
 	require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", userID, clientID).Error)
 	require.ElementsMatch(t, []string{
 		"openid",
@@ -495,7 +496,7 @@ func TestAuthorizationServiceRequiresReauthenticationForAdminAccess(t *testing.T
 	}))
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 
 	tests := []struct {
 		name                 string
@@ -537,7 +538,7 @@ func TestAuthorizationServiceNamesTheRequestedAPI(t *testing.T) {
 		api      = "https://api-a.example.com"
 	)
 	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, userAccess(map[string][]string{api: {}}))
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 
 	// A request for an API without any of its permissions would otherwise look like a plain sign-in
 	for id, parameters := range map[string]map[string]string{
@@ -579,7 +580,7 @@ func TestAuthorizationServiceRequiresConsentForScopelessAPIAccess(t *testing.T) 
 	}))
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 
 	// The user has already signed in to this client, so a bare identity consent is on record
 	_, err := service.consent(t.Context(), userID, clientID, []string{"openid"})
@@ -628,11 +629,11 @@ func TestAuthorizationServiceAuthorizeConsumesInteractionSession(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -676,7 +677,7 @@ func TestInteractionSessionServiceGetRejectsExpiredSession(t *testing.T) {
 		interactionID = "test-interaction"
 	)
 
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -710,7 +711,7 @@ func TestAuthorizationServiceCompleteInteractionRejectsDisabledClient(t *testing
 	)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:            model.Base{ID: interactionID},
 		Scopes:          datatype.StringList{"openid"},
@@ -721,16 +722,16 @@ func TestAuthorizationServiceCompleteInteractionRejectsDisabledClient(t *testing
 	}).Error)
 
 	// The admin disables the client while the user is on the consent screen
-	require.NoError(t, db.Model(&model.OidcClient{}).Where("id = ?", clientID).Update("disabled", true).Error)
+	require.NoError(t, db.Model(&model.Client{}).Where("id = ?", clientID).Update("disabled", true).Error)
 
 	_, err := service.getInteractionSession(t.Context(), interactionID, "")
-	require.True(t, apperror.IsCode(err, apperror.CodeOidcClientDisabled), "expected a disabled client error, got %v", err)
+	require.True(t, apperror.IsCode(err, apperror.CodeClientDisabled), "expected a disabled client error, got %v", err)
 
 	_, err = service.completeInteractionStep(t.Context(), interactionID, userID, "test-session", interactionStepConsent, nil, "", time.Now().UTC(), requestMeta{})
-	require.True(t, apperror.IsCode(err, apperror.CodeOidcClientDisabled), "expected a disabled client error, got %v", err)
+	require.True(t, apperror.IsCode(err, apperror.CodeClientDisabled), "expected a disabled client error, got %v", err)
 
 	var authorizations int64
-	require.NoError(t, db.Model(&model.UserAuthorizedOidcClient{}).Where("client_id = ?", clientID).Count(&authorizations).Error)
+	require.NoError(t, db.Model(&model.UserAuthorizedClient{}).Where("client_id = ?", clientID).Count(&authorizations).Error)
 	require.Zero(t, authorizations)
 }
 
@@ -758,7 +759,7 @@ func TestAuthorizationServiceAuthorizeBindsScopesToInteractionSession(t *testing
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -796,7 +797,7 @@ func TestAuthorizationServiceAuthorizeBindsScopesToInteractionSession(t *testing
 	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
 
 	// The user must not have been recorded as having authorized the escalated scopes
-	var authorizedClient model.UserAuthorizedOidcClient
+	var authorizedClient model.UserAuthorizedClient
 	require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", userID, clientID).Error)
 	require.Equal(t, datatype.StringList{"openid"}, authorizedClient.Scope)
 }
@@ -815,11 +816,11 @@ func TestAuthorizationServiceAuthorizeRejectsInteractionSessionOfOtherClient(t *
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: otherClientID},
 		Name: "Other Client",
 	}).Error)
@@ -859,11 +860,11 @@ func TestAuthorizationServiceAuthorizeSwitchesUserAndResetsRequirements(t *testi
 		Base:     model.Base{ID: otherUserID},
 		Username: "other-user",
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -913,7 +914,7 @@ func TestAuthorizationServiceAuthorizeCountsCompletedStepsOnlyForTheirSession(t 
 	)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:              model.Base{ID: interactionID},
 		Scopes:            datatype.StringList{"openid"},
@@ -946,7 +947,7 @@ func TestAuthorizationServiceAuthorizeReusesInteractionWhileNotSignedIn(t *testi
 
 	const clientID = "test-client"
 
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -972,6 +973,24 @@ func TestAuthorizationServiceAuthorizeReusesInteractionWhileNotSignedIn(t *testi
 	require.Equal(t, int64(1), count)
 }
 
+func TestAuthorizationServiceAuthorizeRejectsOversizedInteraction(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
+
+	const clientID = "test-client"
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+
+	_, err := service.authorize(t.Context(), authorizeInput{
+		requester:     newTestAuthorizeRequester("oversized-request", clientID, ""),
+		requestParams: map[string]string{"client_id": clientID, "state": strings.Repeat("a", maxInteractionParametersSize)},
+	})
+	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+
+	var count int64
+	require.NoError(t, db.Model(&InteractionSession{}).Count(&count).Error)
+	require.Zero(t, count)
+}
+
 func TestAuthorizationServiceAuthorizeRequiresLoginForUserBoundInteraction(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
@@ -985,7 +1004,7 @@ func TestAuthorizationServiceAuthorizeRequiresLoginForUserBoundInteraction(t *te
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -1018,7 +1037,7 @@ func TestAuthorizationServiceCompleteInteractionBindsUserToSession(t *testing.T)
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -1060,7 +1079,7 @@ func TestAuthorizationServiceCompleteInteractionSwitchesUserAndResetsRequirement
 		Base:     model.Base{ID: otherUserID},
 		Username: "other-user",
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -1106,7 +1125,7 @@ func TestAuthorizationServiceConsentStepDoesNotCountForAnotherUser(t *testing.T)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: shownUserID}, Username: "shown"}).Error)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: signedInUserID}, Username: "signed-in"}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 	require.NoError(t, db.Create(&InteractionSession{
 		Base:            model.Base{ID: interactionID},
 		Scopes:          datatype.StringList{"openid", "profile"},
@@ -1125,7 +1144,7 @@ func TestAuthorizationServiceConsentStepDoesNotCountForAnotherUser(t *testing.T)
 	require.Empty(t, auditLogger.events)
 
 	var count int64
-	require.NoError(t, db.Model(&model.UserAuthorizedOidcClient{}).Count(&count).Error)
+	require.NoError(t, db.Model(&model.UserAuthorizedClient{}).Count(&count).Error)
 	require.Zero(t, count)
 
 	var interactionSession InteractionSession
@@ -1151,10 +1170,10 @@ func TestAuthorizationServiceSelectAccountRecomputesConsentForSelectedUser(t *te
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: initiatorID}, Username: "initiator"}).Error)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: switchedID}, Username: "switched"}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
 
 	// The initiator has previously consented to the client; the switched-to user has not.
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   initiatorID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1179,7 +1198,7 @@ func TestAuthorizationServiceSelectAccountRecomputesConsentForSelectedUser(t *te
 
 	// No authorization record may have been silently created for the switched-to user.
 	var count int64
-	require.NoError(t, db.Model(&model.UserAuthorizedOidcClient{}).
+	require.NoError(t, db.Model(&model.UserAuthorizedClient{}).
 		Where("user_id = ? AND client_id = ?", switchedID, clientID).
 		Count(&count).Error)
 	require.Zero(t, count)
@@ -1196,7 +1215,7 @@ func TestAuthorizationServiceInteractionRejectsUserOutsideAllowedGroups(t *testi
 	)
 
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}, Username: "outsider"}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:              model.Base{ID: clientID},
 		Name:              "Restricted Client",
 		IsGroupRestricted: true,
@@ -1215,14 +1234,14 @@ func TestAuthorizationServiceInteractionRejectsUserOutsideAllowedGroups(t *testi
 	}
 
 	var count int64
-	require.NoError(t, db.Model(&model.UserAuthorizedOidcClient{}).Where("user_id = ?", userID).Count(&count).Error)
+	require.NoError(t, db.Model(&model.UserAuthorizedClient{}).Where("user_id = ?", userID).Count(&count).Error)
 	require.Zero(t, count)
 	require.Empty(t, auditLogger.events)
 }
 
 func TestValidateClientPKCERequirement(t *testing.T) {
-	pkceClient := Client{OidcClient: model.OidcClient{Base: model.Base{ID: "c"}, PkceEnabled: true}}
-	plainClient := Client{OidcClient: model.OidcClient{Base: model.Base{ID: "c"}}}
+	pkceClient := Client{Client: model.Client{Base: model.Base{ID: "c"}, PkceEnabled: true}}
+	plainClient := Client{Client: model.Client{Base: model.Base{ID: "c"}}}
 
 	withChallenge := newTestAuthorizeRequesterWithForm("with-challenge", "c", url.Values{"code_challenge": {"abc123"}})
 	withoutChallenge := newTestAuthorizeRequesterWithForm("without-challenge", "c", url.Values{})
@@ -1246,10 +1265,10 @@ func TestAuthorizationServiceAuthorizeEnforcesPerClientPKCE(t *testing.T) {
 		clientID = "pkce-client"
 	)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}, Username: "test-user"}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "PKCE Client", PkceEnabled: true}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{UserID: userID, ClientID: clientID, Scope: datatype.StringList{"openid"}}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "PKCE Client", PkceEnabled: true}).Error)
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{UserID: userID, ClientID: clientID, Scope: datatype.StringList{"openid"}}).Error)
 
-	pkceClient := Client{OidcClient: model.OidcClient{Base: model.Base{ID: clientID}, Name: "PKCE Client", PkceEnabled: true}}
+	pkceClient := Client{Client: model.Client{Base: model.Base{ID: clientID}, Name: "PKCE Client", PkceEnabled: true}}
 
 	// Without a code_challenge the request is rejected before any interaction.
 	missing := newTestAuthorizeRequesterWithForm("authz-no-pkce", clientID, url.Values{})
@@ -1287,12 +1306,12 @@ func TestAuthorizationServiceAuthorizePARRequiredClient(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:                                model.Base{ID: clientID},
 		Name:                                "Test Client",
 		RequiresPushedAuthorizationRequests: true,
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1301,7 +1320,7 @@ func TestAuthorizationServiceAuthorizePARRequiredClient(t *testing.T) {
 	authorize := func(interactionID string, hasPushedAuthorizationRequest bool) (authorizationResult, error) {
 		requester := newTestAuthorizeRequester("par-request", clientID, "")
 		requester.(*fosite.AuthorizeRequest).Client = Client{
-			OidcClient: model.OidcClient{
+			Client: model.Client{
 				Base:                                model.Base{ID: clientID},
 				Name:                                "Test Client",
 				RequiresPushedAuthorizationRequests: true,
@@ -1348,7 +1367,7 @@ func TestAuthorizationServiceInteractionRequestQuery(t *testing.T) {
 		interactionID = "test-interaction"
 	)
 
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -1393,11 +1412,11 @@ func TestAuthorizationServiceAuthorizeUsesLoginAuthenticationTime(t *testing.T) 
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1435,11 +1454,11 @@ func TestAuthorizationServiceAuthorizeRequiresReauthenticationWhenMaxAgeExceeded
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1475,11 +1494,11 @@ func TestAuthorizationServiceAuthorizeUsesCompletedReauthenticationTime(t *testi
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1524,11 +1543,11 @@ func TestAuthorizationServiceAuthorizeUsesOriginalInteractionRequestTime(t *test
 	require.NoError(t, db.Create(&model.User{
 		Base: model.Base{ID: userID},
 	}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{
 		UserID:   userID,
 		ClientID: clientID,
 		Scope:    datatype.StringList{"openid"},
@@ -1575,7 +1594,7 @@ func TestInteractionSessionServiceSavePersistsParameters(t *testing.T) {
 		interactionID = "test-interaction"
 	)
 
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: clientID},
 		Name: "Test Client",
 	}).Error)
@@ -1618,7 +1637,7 @@ func newTestAuthorizeRequesterWithForm(requestID, clientID string, form url.Valu
 	requester.ID = requestID
 	requester.RequestedAt = time.Now().UTC()
 	requester.Client = Client{
-		OidcClient: model.OidcClient{
+		Client: model.Client{
 			Base: model.Base{ID: clientID},
 			Name: "Test Client",
 		},
@@ -1669,11 +1688,11 @@ func TestAuthorizationServiceSkipConsentGrantsWithoutInteraction(t *testing.T) {
 		clientID = "test-client"
 	)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}).Error)
 
-	// No prior UserAuthorizedOidcClient record exists, so a client without skip-consent would require the consent screen here
+	// No prior UserAuthorizedClient record exists, so a client without skip-consent would require the consent screen here
 	requester := newTestAuthorizeRequester("skip-consent-request", clientID, "")
-	requester.(*fosite.AuthorizeRequest).Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}}
+	requester.(*fosite.AuthorizeRequest).Client = Client{Client: model.Client{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}}
 
 	authorization, err := service.authorize(t.Context(), authorizeInput{
 		userID:             userID,
@@ -1686,7 +1705,7 @@ func TestAuthorizationServiceSkipConsentGrantsWithoutInteraction(t *testing.T) {
 	require.NotNil(t, authorization.Session)
 
 	var count int64
-	require.NoError(t, db.Model(&model.UserAuthorizedOidcClient{}).Where("user_id = ? AND client_id = ?", userID, clientID).Count(&count).Error)
+	require.NoError(t, db.Model(&model.UserAuthorizedClient{}).Where("user_id = ? AND client_id = ?", userID, clientID).Count(&count).Error)
 	require.Equal(t, int64(1), count)
 
 	require.Equal(t, []auditlogs.Event{auditlogs.EventNewClientAuthorization}, auditLogger.events)
@@ -1702,10 +1721,10 @@ func TestAuthorizationServiceSkipConsentHonorsPromptConsent(t *testing.T) {
 		clientID = "test-client"
 	)
 	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
-	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}).Error)
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}).Error)
 
 	requester := newTestAuthorizeRequester("skip-consent-prompt-request", clientID, "consent")
-	requester.(*fosite.AuthorizeRequest).Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}}
+	requester.(*fosite.AuthorizeRequest).Client = Client{Client: model.Client{Base: model.Base{ID: clientID}, Name: "Test Client", SkipConsent: true}}
 
 	authorization, err := service.authorize(t.Context(), authorizeInput{
 		userID:             userID,
@@ -1719,4 +1738,67 @@ func TestAuthorizationServiceSkipConsentHonorsPromptConsent(t *testing.T) {
 	interactionSession, err := newInteractionSessionService(db).get(t.Context(), authorization.InteractionID)
 	require.NoError(t, err)
 	require.True(t, interactionSession.ConsentRequired)
+}
+
+func TestAuthorizationServiceAuthorizeEndsSessionSignedInOnlyForTheRequest(t *testing.T) {
+	requestedAt := time.Now().Add(-time.Minute).UTC()
+
+	tests := []struct {
+		name               string
+		authenticationTime time.Time
+		sessionRemembered  bool
+		endSession         bool
+	}{
+		{name: "signed in for the request without staying", authenticationTime: requestedAt.Add(30 * time.Second), endSession: true},
+		{name: "signed in for the request and stayed", authenticationTime: requestedAt.Add(30 * time.Second), sessionRemembered: true},
+		{name: "signed in before the request", authenticationTime: requestedAt.Add(-time.Hour)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := testutils.NewDatabaseForTest(t)
+			require.NoError(t, claimmappingpolicy.Bootstrap(t.Context(), db))
+			service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
+
+			const (
+				userID        = "test-user"
+				clientID      = "test-client"
+				interactionID = "test-interaction"
+			)
+
+			require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
+			require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+			require.NoError(t, db.Create(&model.UserAuthorizedClient{
+				UserID:   userID,
+				ClientID: clientID,
+				Scope:    datatype.StringList{"openid"},
+			}).Error)
+			require.NoError(t, db.Create(&InteractionSession{
+				Base:        model.Base{ID: interactionID},
+				Scopes:      datatype.StringList{"openid"},
+				ClientID:    clientID,
+				RequestedAt: datatype.DateTime(requestedAt),
+				Parameters:  map[string]string{},
+			}).Error)
+
+			authorization, err := service.authorize(t.Context(), authorizeInput{
+				userID:             userID,
+				sessionID:          "test-session",
+				authenticationTime: tt.authenticationTime,
+				sessionRemembered:  tt.sessionRemembered,
+				requester:          newTestAuthorizeRequester(interactionID, clientID, ""),
+				interactionID:      interactionID,
+			})
+			require.NoError(t, err)
+			require.False(t, authorization.RequiresInteraction)
+			require.Equal(t, tt.endSession, authorization.EndSession)
+
+			// A grant that outlives its session must not carry the session's ID, or the code exchange would be refused
+			if tt.endSession {
+				require.Empty(t, authorization.Session.SessionID)
+			} else {
+				require.Equal(t, "test-session", authorization.Session.SessionID)
+			}
+		})
+	}
 }

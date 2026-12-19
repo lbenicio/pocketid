@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-playground/locales"
+	"github.com/go-playground/locales/ar"
 	"github.com/go-playground/locales/ca"
 	"github.com/go-playground/locales/cs"
 	"github.com/go-playground/locales/da"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-playground/locales/et"
 	"github.com/go-playground/locales/fi"
 	"github.com/go-playground/locales/fr"
+	"github.com/go-playground/locales/hr"
 	"github.com/go-playground/locales/hu"
 	"github.com/go-playground/locales/it"
 	"github.com/go-playground/locales/ja"
@@ -31,6 +33,7 @@ import (
 	"github.com/go-playground/locales/pt"
 	"github.com/go-playground/locales/pt_BR"
 	"github.com/go-playground/locales/ru"
+	"github.com/go-playground/locales/sl"
 	"github.com/go-playground/locales/sv"
 	"github.com/go-playground/locales/tr"
 	"github.com/go-playground/locales/uk"
@@ -45,6 +48,7 @@ const baseLocale = "en"
 // dateLocales lists the languages emails can be sent in, keyed by the locale codes the frontend stores for users
 // A message catalog for a language that is missing here is not used
 var dateLocales = map[string]locales.Translator{
+	"ar":    ar.New(),
 	"ca":    ca.New(),
 	"cs":    cs.New(),
 	"da":    da.New(),
@@ -54,6 +58,7 @@ var dateLocales = map[string]locales.Translator{
 	"et":    et.New(),
 	"fi":    fi.New(),
 	"fr":    fr.New(),
+	"hr":    hr.New(),
 	"hu":    hu.New(),
 	"it":    it.New(),
 	"ja":    ja.New(),
@@ -65,6 +70,7 @@ var dateLocales = map[string]locales.Translator{
 	"pt":    pt.New(),
 	"pt-BR": pt_BR.New(),
 	"ru":    ru.New(),
+	"sl":    sl.New(),
 	"sv":    sv.New(),
 	"tr":    tr.New(),
 	"uk":    uk.New(),
@@ -129,6 +135,20 @@ func loadLocalizers(fsys fs.FS, dir string) (map[string]*localizer, error) {
 	}
 
 	return localizers, nil
+}
+
+func (l *localizer) Dir() string {
+	if l.Locale == "ar" {
+		return "rtl"
+	}
+	return "ltr"
+}
+
+func (l *localizer) Align() string {
+	if l.Dir() == "rtl" {
+		return "right"
+	}
+	return "left"
 }
 
 // T returns the message for key with each {name} replaced by the value that follows that name in args

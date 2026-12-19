@@ -10,6 +10,7 @@
 	const currentLocale = getLocale();
 
 	const locales = {
+		ar: 'العربية',
 		ca: 'Català',
 		cs: 'Čeština',
 		da: 'Dansk',
@@ -19,6 +20,7 @@
 		et: 'Eesti',
 		fi: 'Suomi',
 		fr: 'Français',
+		hr: 'Hrvatski',
 		hu: 'Magyar',
 		it: 'Italiano',
 		ja: '日本語',
@@ -30,6 +32,7 @@
 		pt: 'Português',
 		'pt-BR': 'Português brasileiro',
 		ru: 'Русский',
+		sl: 'Slovenščina',
 		sv: 'Svenska',
 		tr: 'Türkçe',
 		uk: 'Українська',
@@ -46,7 +49,7 @@
 
 <SearchableSelect
 	{...controlProps}
-	class="h-(--h-sm) w-fit min-w-40 pr-2 pl-3"
+	class="h-(--h-sm) w-fit min-w-40 ps-3 pe-2"
 	items={Object.entries(locales).map(([value, label]) => ({ value, label }))}
 	value={currentLocale}
 	onSelect={(locale) => updateLocale(locale as Locale)}

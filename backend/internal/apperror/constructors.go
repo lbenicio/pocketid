@@ -205,8 +205,8 @@ func OidcInteractionNotFound() *Error {
 		WithDetail("resource", "OIDC interaction")
 }
 
-func OidcClientIDNotMatching() *Error {
-	return New(CodeOidcClientIDNotMatching, http.StatusBadRequest, "Client ID in request doesn't match client ID in token")
+func ClientIDNotMatching() *Error {
+	return New(CodeClientIDNotMatching, http.StatusBadRequest, "Client ID in request doesn't match client ID in token")
 }
 
 func ShuttingDown() *Error {
@@ -215,6 +215,10 @@ func ShuttingDown() *Error {
 
 func UIConfigDisabled() *Error {
 	return New(CodeUIConfigDisabled, http.StatusForbidden, "The configuration can't be changed since the UI configuration is disabled")
+}
+
+func AssetSetByEnv(variable string) *Error {
+	return New(CodeAssetSetByEnv, http.StatusConflict, "The file can't be changed since the "+variable+" environment variable sets it")
 }
 
 func InvalidUserID() *Error {
@@ -235,6 +239,10 @@ func DeviceLoginRequestInvalidOrExpired() *Error {
 
 func DeviceLoginDenied() *Error {
 	return New(CodeDeviceLoginDenied, http.StatusForbidden, "Device login request was denied")
+}
+
+func DeviceLoginDisabled() *Error {
+	return New(CodeDeviceLoginDisabled, http.StatusForbidden, "Sign-in with another device is disabled")
 }
 
 func InvalidAPIKey() *Error {
@@ -309,6 +317,10 @@ func OpenSignupDisabled() *Error {
 	return New(CodeOpenSignupDisabled, http.StatusForbidden, "Open user signup is not enabled")
 }
 
+func SignupDisabled() *Error {
+	return New(CodeSignupDisabled, http.StatusForbidden, "User signup is disabled")
+}
+
 func ClientIDAlreadyExists() *Error {
 	return New(CodeClientIDAlreadyExists, http.StatusConflict, "Client ID is already in use")
 }
@@ -323,6 +335,10 @@ func EmailDisabled() *Error {
 
 func ImageNotFound() *Error {
 	return New(CodeImageNotFound, http.StatusNotFound, "Image not found")
+}
+
+func ImageDownloadFailed(cause error) *Error {
+	return Wrap(cause, CodeImageDownloadFailed, http.StatusUnprocessableEntity, "Image could not be downloaded")
 }
 
 func LogoDownloadFailed(cause error) *Error {
@@ -350,9 +366,9 @@ func DocsUnavailable(cause error) *Error {
 	return Wrap(cause, CodeDocsUnavailable, http.StatusBadGateway, "The documentation could not be loaded, search https://pocket-id.org/docs instead")
 }
 
-func InvalidLogoURL(cause error) *Error {
-	return Wrap(cause, CodeValidationFailed, http.StatusBadRequest, "Logo URL is not allowed").WithFields([]FieldError{{
-		Field:   "logoUrl",
+func InvalidImageURL(field string, cause error) *Error {
+	return Wrap(cause, CodeValidationFailed, http.StatusBadRequest, "Image URL is not allowed").WithFields([]FieldError{{
+		Field:   field,
 		Code:    "invalid_value",
 		Message: "must be a public HTTP or HTTPS URL",
 	}})
@@ -362,8 +378,8 @@ func OidcPARRequired() *Error {
 	return New(CodeOidcPARRequired, http.StatusBadRequest, "This client requires pushed authorization requests")
 }
 
-func OidcClientDisabled() *Error {
-	return New(CodeOidcClientDisabled, http.StatusForbidden, "This app has been disabled by an administrator")
+func ClientDisabled() *Error {
+	return New(CodeClientDisabled, http.StatusForbidden, "This app has been disabled by an administrator")
 }
 
 func InvalidEmailVerificationToken() *Error {

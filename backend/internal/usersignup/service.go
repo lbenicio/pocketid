@@ -61,6 +61,10 @@ func newService(deps Dependencies, actorService *actor.Service) *Service {
 func (s *Service) SignUp(ctx context.Context, config *appconfig.AppConfigModel, signupData signUpDto, ipAddress, userAgent string) (model.User, string, error) {
 	tokenProvided := signupData.Token != ""
 
+	// Disabled sign-ups also close the signup links that are still valid, since admins turn them off to stop new accounts
+	if config.AllowUserSignups.String() == "disabled" {
+		return model.User{}, "", apperror.SignupDisabled()
+	}
 	if config.AllowUserSignups.String() != "open" && !tokenProvided {
 		return model.User{}, "", apperror.OpenSignupDisabled()
 	}
@@ -301,8 +305,8 @@ func (s *Service) DeleteSignupToken(ctx context.Context, tokenID string) error {
 		return nil
 	}
 
-	// The token doesn't exist (or has expired): deleting it already reaches the desired end state
-	return nil
+	// Expired tokens are gone from the state store, so they are reported as missing too
+	return apperror.NotFound("Signup token")
 }
 
 // signupTokenEntry pairs a signup token's actor ID with its stored state
@@ -354,7 +358,12 @@ func (s *Service) listSignupTokenStates(ctx context.Context) ([]signupTokenEntry
 	return entries, nil
 }
 
-func (s *Service) CreateSignupToken(ctx context.Context, ttl time.Duration, usageLimit int, userGroupIDs []string, sentTo string) (SignupToken, error) {
+func (s *Service) CreateSignupToken(ctx context.Context, config *appconfig.AppConfigModel, ttl time.Duration, usageLimit int, userGroupIDs []string, sentTo string) (SignupToken, error) {
+	// A link created while sign-ups are disabled could not be used
+	if config.AllowUserSignups.String() == "disabled" {
+		return SignupToken{}, apperror.SignupDisabled()
+	}
+
 	// Load the referenced user groups to validate them and to include them in the response
 	var userGroups []model.UserGroup
 	if len(userGroupIDs) > 0 {

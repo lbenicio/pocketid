@@ -202,14 +202,9 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		}
 	}
 
-	tx := s.db.Begin()
-	defer func() {
-		tx.Rollback()
-	}()
-
-	// Load & delete the session row
+	// Consume the challenge on its own, so a failed verification can't restore it for another attempt
 	var storedSession WebauthnSession
-	result := tx.
+	result := s.db.
 		WithContext(ctx).
 		Clauses(clause.Returning{}).
 		Delete(&storedSession, "id = ?", sessionID)
@@ -229,7 +224,7 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		UserID:           []byte(principal.UserID),
 	}
 
-	user, err := loadPasskeyUser(ctx, tx, principal.UserID)
+	user, err := loadPasskeyUser(ctx, s.db, principal.UserID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return WebauthnCredential{}, apperror.UserNotFound()
 	}
@@ -285,6 +280,12 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		// The attestation was verified above whenever it is required
 		AttestationVerified: attestationRequired,
 	}
+
+	// Store the passkey with its audit log entry in a transaction that starts only now, because a SQLite transaction holds the database's write lock from its start
+	tx := s.db.Begin()
+	defer func() {
+		tx.Rollback()
+	}()
 	err = tx.
 		WithContext(ctx).
 		Create(&credentialToStore).
@@ -316,13 +317,13 @@ func (s *Service) describe(credential *WebauthnCredential) {
 }
 
 // requireSudoToEnroll makes the browser session of an admin prove an existing passkey before another one is added, since a passkey holds all of the admin's access and outlives the session
-// An admin without a passkey has none to prove, which is how the first one is enrolled after the setup
+// Having no passkey left is no exemption, because a session without sudo may remove them all
 func requireSudoToEnroll(principal authz.Principal, user *passkeyUser) error {
-	if !user.IsAdmin || len(user.credentials) == 0 {
+	if !user.IsAdmin {
 		return nil
 	}
 
-	// An admin who lost their passkeys signs in with a login code to enrol a new one, which that sign-in allows for a short while
+	// A sign-in without a passkey, such as the setup or a login code, lets an admin enrol one for a short while
 	if principal.AuthenticationMethod != authenticationMethodPhishingResistant && time.Since(principal.AuthenticationTime) < enrollmentWindow {
 		return nil
 	}
@@ -687,7 +688,15 @@ func classifyPasskeyError(err error, fallback func(error) *apperror.Error) *appe
 		return apperror.PasskeyUserVerificationRequired(err)
 	}
 
-	return fallback(err)
+	return fallback(withDevInfo(err))
+}
+
+// withDevInfo appends the reason go-webauthn keeps in DevInfo, because its error message only names the step that failed
+func withDevInfo(err error) error {
+	if protocolError, ok := errors.AsType[*protocol.Error](err); ok && protocolError.DevInfo != "" {
+		return fmt.Errorf("%w: %s", err, protocolError.DevInfo)
+	}
+	return err
 }
 
 func discardUnrequestedFalseAppIDOutput(session protocol.SessionExtensions, credential *protocol.ParsedCredentialAssertionData) {

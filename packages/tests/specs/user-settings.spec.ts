@@ -292,7 +292,7 @@ test('Update user group assignments', async ({ page }) => {
 	await page.getByRole('tab', { name: 'Groups' }).click();
 
 	// Memberships save at once: Designers is added through the picker and Developers is removed from the list
-	await page.getByRole('button', { name: 'Add to groups…' }).click();
+	await page.getByRole('button', { name: 'Add to groups', exact: true }).click();
 	const picker = page.getByRole('dialog');
 	await picker.getByRole('checkbox', { name: userGroups.designers.friendlyName }).click();
 	await picker.getByRole('button', { name: 'Add to 1 group' }).click();
@@ -369,11 +369,11 @@ test('User ID from the page URL stays in one API path segment', async ({ page })
 	page.on('request', (request) => requestedPaths.push(new URL(request.url()).pathname));
 
 	// A crafted ID must not turn the user lookup into a request for another endpoint
-	const id = `../../oidc/clients/${oidcClients.nextcloud.id}/logo?light=1`;
+	const id = `../../clients/${oidcClients.nextcloud.id}/logo?light=1`;
 	await page.goto(`/settings/admin/users/${encodeURIComponent(id)}`);
 
 	await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
-	expect(requestedPaths.filter((path) => path.startsWith('/api/oidc/clients/'))).toEqual([]);
+	expect(requestedPaths.filter((path) => path.startsWith('/api/clients/'))).toEqual([]);
 });
 
 test('Reorder table columns in the column picker', async ({ page }) => {

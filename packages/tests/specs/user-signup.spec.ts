@@ -117,7 +117,7 @@ test.describe('Initial User Signup', () => {
 		await expect(
 			page.getByRole('heading', { name: 'Which features do you want to enable?' })
 		).toBeVisible();
-		await page.getByRole('checkbox', { name: /^APIs/ }).click();
+		await page.getByRole('switch', { name: 'APIs', exact: true }).click();
 		await page.getByRole('button', { name: 'Continue' }).click();
 
 		await page.waitForURL('/signup/add-passkey');
@@ -175,7 +175,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByRole('heading', { name: 'Sign-ups are closed' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Sign-ups closed' })).toBeVisible();
 		});
 
 		test('Signup with token - success flow', async ({ page }) => {
@@ -215,7 +215,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByRole('heading', { name: 'Sign-ups are invite-only' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Invite only' })).toBeVisible();
 		});
 
 		test('Open signup - success flow', async ({ page }) => {
@@ -223,7 +223,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByText('You’ll add a passkey next.')).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Sign up' })).toBeVisible();
 
 			await page.getByLabel('First name').fill('Jane');
 			await page.getByLabel('Last name').fill('Smith');
@@ -293,7 +293,18 @@ test.describe('User Signup', () => {
 			await page.getByRole('button', { name: 'Add passkey' }).click();
 
 			await page.waitForURL('/settings/account');
-			await expect(page.getByText('Add a backup passkey')).toBeVisible();
+			const backupReminder = page.getByRole('status').filter({ hasText: 'Add a backup passkey' });
+			await expect(backupReminder).toBeVisible();
+
+			// The dismissal is saved on the account, so it stays hidden after a reload until it expires
+			await Promise.all([
+				page.waitForResponse('**/api/users/me/preferences'),
+				backupReminder.getByRole('button', { name: 'Dismiss' }).click()
+			]);
+			await expect(backupReminder).toBeHidden();
+			await page.reload();
+			await expect(page.getByRole('tab', { name: 'Profile' })).toBeVisible();
+			await expect(backupReminder).toBeHidden();
 		});
 
 		test('Dismiss passkey setup during signup for one day', async ({ page }) => {

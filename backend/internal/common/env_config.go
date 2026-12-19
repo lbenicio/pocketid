@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -80,6 +81,12 @@ type EnvConfigSchema struct {
 	VersionCheckDisabled      bool             `env:"VERSION_CHECK_DISABLED"`
 	StaticApiKey              string           `env:"STATIC_API_KEY" options:"file"`
 
+	// AuditLogStreamURL is the HTTP collector, such as a SIEM, that audit events are shipped to, and leaving it empty turns the stream off
+	AuditLogStreamURL        string `env:"AUDIT_LOG_STREAM_URL"`
+	AuditLogStreamKey        string `env:"AUDIT_LOG_STREAM_KEY" options:"file"`
+	AuditLogStreamAuthHeader string `env:"AUDIT_LOG_STREAM_AUTH_HEADER"`
+	AuditLogStreamFormat     string `env:"AUDIT_LOG_STREAM_FORMAT" options:"toLower"`
+
 	// AllowedFrameAncestors lists the origins that may embed Pocket ID in an iframe and sign in with a passkey there
 	// Signing in only sticks when they are on the same site as Pocket ID, because its cookies are SameSite=Lax
 	AllowedFrameAncestors FrameAncestorsConfig `env:"ALLOWED_FRAME_ANCESTORS"`
@@ -114,6 +121,7 @@ type EnvConfigSchema struct {
 	OutboundAllowedHostsBackchannelLogout string `env:"OUTBOUND_ALLOWED_HOSTS_BACKCHANNEL_LOGOUT"`
 	OutboundAllowedHostsFederatedJWKS     string `env:"OUTBOUND_ALLOWED_HOSTS_FEDERATED_JWKS"`
 	OutboundAllowedHostsLDAPPicture       string `env:"OUTBOUND_ALLOWED_HOSTS_LDAP_PICTURE"`
+	OutboundAllowedHostsApplicationImage  string `env:"OUTBOUND_ALLOWED_HOSTS_APPLICATION_IMAGE"`
 
 	// TLS cert and key need special treatment with fsnotify, so we aren't using `options:"file"`
 	TLSCert     string `env:"TLS_CERT"`
@@ -121,13 +129,22 @@ type EnvConfigSchema struct {
 	TLSCertFile string `env:"TLS_CERT_FILE"`
 	TLSKeyFile  string `env:"TLS_KEY_FILE"`
 
+	// The asset paths point to files that replace the logos, favicon, email logo, background image, default profile picture and title font, which can then no longer be changed in the UI
+	LogoLightPath             string `env:"LOGO_LIGHT_PATH"`
+	LogoDarkPath              string `env:"LOGO_DARK_PATH"`
+	EmailLogoPath             string `env:"EMAIL_LOGO_PATH"`
+	FaviconPath               string `env:"FAVICON_PATH"`
+	BackgroundImagePath       string `env:"BACKGROUND_IMAGE_PATH"`
+	DefaultProfilePicturePath string `env:"DEFAULT_PROFILE_PICTURE_PATH"`
+	FontPath                  string `env:"FONT_PATH"`
+
 	MaxMindLicenseKey string `env:"MAXMIND_LICENSE_KEY" options:"file"`
 	GeoLiteDBPath     string `env:"GEOLITE_DB_PATH"`
 	GeoLiteDBUrl      string `env:"GEOLITE_DB_URL"`
 	// CloudflareLocationHeaders trusts location headers supplied by a Cloudflare proxy instead of using GeoLite
 	CloudflareLocationHeaders bool `env:"CLOUDFLARE_LOCATION_HEADERS"`
 
-	// IconLibraryURL is the base URL of the icon collection admins can pick OIDC client logos from
+	// IconLibraryURL is the base URL of the icon collection admins can pick client logos from
 	// It must serve index.json and the svg and png directories in the same layout as the selfh.st/icons repository
 	// Setting it to "disabled" turns the icon library off, so Pocket ID never contacts it
 	IconLibraryURL string `env:"ICON_LIBRARY_URL" options:"trimTrailingSlash"`
@@ -199,7 +216,6 @@ func defaultConfig() EnvConfigSchema {
 		FileBackend:                "filesystem",
 		CachePath:                  "cache",
 		AuditLogRetentionDays:      90,
-		AllowInsecureCallbackURLs:  true, // TODO: Default to false in major v3
 		AppURL:                     AppUrl,
 		Port:                       "1411",
 		Host:                       "0.0.0.0",
@@ -269,6 +285,12 @@ func ValidateEnvConfig(config *EnvConfigSchema) error {
 
 	if config.StaticApiKey != "" && len(config.StaticApiKey) < 16 {
 		return errors.New("when set, STATIC_API_KEY must be at least 16 characters long")
+	}
+
+	// Without a URL the stream is off, so its other settings would be ignored without anyone noticing that no events are shipped
+	// The audit log module validates the values themselves when it sets up the stream
+	if config.AuditLogStreamURL == "" && (config.AuditLogStreamKey != "" || config.AuditLogStreamAuthHeader != "" || config.AuditLogStreamFormat != "") {
+		return errors.New("AUDIT_LOG_STREAM_KEY, AUDIT_LOG_STREAM_AUTH_HEADER and AUDIT_LOG_STREAM_FORMAT require AUDIT_LOG_STREAM_URL")
 	}
 
 	// Prepare the DB config
@@ -527,6 +549,27 @@ func validateFrancisBootstrap(config *EnvConfigSchema) error {
 }
 
 // HasEmbeddedFrancisRuntime returns true when Pocket ID runs the Francis actor runtime inside its own process, which is the case unless FRANCIS_RUNTIME_ADDRESS points to a standalone runtime
+// AssetFile is an application asset file set with an environment variable
+type AssetFile struct {
+	Variable string
+	Path     string
+}
+
+// AssetFiles returns the application asset files set in the environment, keyed by asset name
+func (c *EnvConfigSchema) AssetFiles() map[string]AssetFile {
+	files := map[string]AssetFile{
+		"logoLight":               {"LOGO_LIGHT_PATH", c.LogoLightPath},
+		"logoDark":                {"LOGO_DARK_PATH", c.LogoDarkPath},
+		"logoEmail":               {"EMAIL_LOGO_PATH", c.EmailLogoPath},
+		"favicon":                 {"FAVICON_PATH", c.FaviconPath},
+		"background":              {"BACKGROUND_IMAGE_PATH", c.BackgroundImagePath},
+		"default-profile-picture": {"DEFAULT_PROFILE_PICTURE_PATH", c.DefaultProfilePicturePath},
+		"font":                    {"FONT_PATH", c.FontPath},
+	}
+	maps.DeleteFunc(files, func(_ string, f AssetFile) bool { return f.Path == "" })
+	return files
+}
+
 func (c *EnvConfigSchema) HasEmbeddedFrancisRuntime() bool {
 	return len(c.francisAddresses) == 0
 }
@@ -581,7 +624,7 @@ func validateURLOrDisabled(key string, value *string, defaultURL string) error {
 	return nil
 }
 
-// IconLibraryEnabled reports whether admins can pick OIDC client logos from the icon library
+// IconLibraryEnabled reports whether admins can pick client logos from the icon library
 func (c *EnvConfigSchema) IconLibraryEnabled() bool {
 	return c.IconLibraryURL != URLDisabled
 }

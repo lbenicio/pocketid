@@ -1,28 +1,31 @@
 <script lang="ts">
 	import AdvancedDisclosure from '#lib/components/advanced-disclosure.svelte';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.ts';
-	import OidcClientAvatar from '#lib/components/oidc-client-avatar.svelte';
+	import ClientAvatar from '#lib/components/client-avatar.svelte';
 	import { Button, buttonVariants } from '@pocket-id/ui/button';
+	import { cn } from '@pocket-id/ui/utils';
 	import * as DropdownMenu from '@pocket-id/ui/dropdown-menu';
 	import * as InputGroup from '@pocket-id/ui/input-group';
 	import { m } from '#lib/paraglide/messages.js';
 	import OIDCService from '#lib/services/oidc-service.ts';
+	import UserService from '#lib/services/user-service.ts';
 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
 	import userStore from '#lib/stores/user-store.ts';
 	import type { Paginated } from '#lib/types/list-request.type.ts';
-	import type { AccessibleOidcClient, AuthorizedOidcClient } from '#lib/types/oidc.type.ts';
+	import type { AccessibleClient, AuthorizedClient } from '#lib/types/oidc.type.ts';
 	import { latestRequest } from '#lib/utils/latest-request-util.ts';
 	import { debounced } from '#lib/utils/debounce-util.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
+	import { formatRelativeTime } from '#lib/utils/locale.util.ts';
 	import { cssMs } from '#lib/utils/style.ts';
 	import ArrowUpRightIcon from '~icons/solar/arrow-right-up-linear';
 	import BanIcon from '~icons/solar/forbidden-circle-bold';
+	import CloseIcon from '~icons/solar/close-linear';
 	import LinkIcon from '~icons/solar/link-round-bold-duotone';
 	import PinIcon from '~icons/solar/pin-bold-duotone';
 	import PlusIcon from '~icons/solar/add-circle-bold';
 	import SearchIcon from '~icons/solar/magnifier-linear';
 	import SortIcon from '~icons/solar/sort-vertical-linear';
-	import { formatDistanceToNow } from 'date-fns';
 	import { PersistedState } from 'runed';
 	import { flip } from 'svelte/animate';
 	import { quintOut } from 'svelte/easing';
@@ -38,19 +41,32 @@
 	let { data } = $props();
 
 	const oidcService = new OIDCService();
+	const userService = new UserService();
 	const requestOptions = data.appRequestOptions;
 	const otherRequestOptions = data.authorizedClientRequestOptions;
 
-	let clients: Paginated<AccessibleOidcClient> = $state(data.clients);
-	let authorizedClients: Paginated<AuthorizedOidcClient> = $state(
+	let clients: Paginated<AccessibleClient> = $state(data.clients);
+	let authorizedClients: Paginated<AuthorizedClient> = $state(
 		data.authorizedClientsWithoutLaunchURL
 	);
 	let searchValue = $state('');
 	let showOtherApps = $state(false);
 	let searchInput = $state<HTMLInputElement | null>(null);
 
-	// Pins live in this browser only, as the IDs of apps with a launch link in the order the user arranged them
-	const pinnedIds = new PersistedState<string[]>('my-apps-pinned', []);
+	// Pins are saved with the account, as the IDs of apps with a launch link in the order the user arranged them
+	let pinnedIds = $state(data.pinnedApps);
+	// Users who never pin can close the hint, which hides the pinned row until they pin an app
+	const pinHintDismissed = new PersistedState('pin-hint-dismissed', false);
+	const launchUrlHintDismissed = new PersistedState('launch-url-hint-dismissed', false);
+
+	// The pins change right away, and go back to the previous ones when saving fails
+	function savePins(ids: string[], previous = pinnedIds) {
+		pinnedIds = ids;
+		userService.updateCurrentPreferences({ pinnedApps: ids }).catch((e) => {
+			pinnedIds = previous;
+			axiosErrorToast(e);
+		});
+	}
 
 	// Apps the user signed in to that have no launch link, in the shape of the launchable ones
 	const otherApps = $derived(
@@ -58,16 +74,19 @@
 	);
 	// A pin whose app is no longer listed, because access was removed or it lost its launch link, stays stored but hidden
 	const pinnedApps = $derived(
-		pinnedIds.current
+		pinnedIds
 			.map((id) => clients.data.find((client) => client.id === id))
 			.filter((client) => !!client)
 	);
 	// A search hides the pinned row, so only then does the list repeat the pinned apps
 	const listedApps = $derived(
-		searchValue
-			? clients.data
-			: clients.data.filter((client) => !pinnedIds.current.includes(client.id))
+		searchValue ? clients.data : clients.data.filter((client) => !pinnedIds.includes(client.id))
 	);
+	// The tiles lead with the pinned apps in pin order
+	const tileApps = $derived([
+		...pinnedApps,
+		...clients.data.filter((client) => !pinnedIds.includes(client.id))
+	]);
 	const hasMoreApps = $derived(clients.pagination.currentPage < clients.pagination.totalPages);
 	const noMatches = $derived(
 		!!searchValue && clients.pagination.totalItems + authorizedClients.pagination.totalItems === 0
@@ -81,6 +100,9 @@
 	);
 	// Without any app to open the apps without a launch link become the page's list instead of a collapsed footnote
 	let hasLaunchableApps = $state(data.clients.pagination.totalItems > 0);
+	// A few apps fill the page as tiles, so the pinned row and the A–Z list only start above this count
+	const maxTileApps = 12;
+	let showAsTiles = $state(data.clients.pagination.totalItems <= maxTileApps);
 
 	const hour = new Date().getHours();
 	const greeting = (name: string) =>
@@ -110,6 +132,7 @@
 				if (!search) {
 					hasAnyApps = clients.pagination.totalItems + authorizedClients.pagination.totalItems > 0;
 					hasLaunchableApps = clients.pagination.totalItems > 0;
+					showAsTiles = clients.pagination.totalItems <= maxTileApps;
 				}
 			});
 		} catch (e) {
@@ -189,12 +212,17 @@
 		};
 	}
 
+	const tileClass =
+		'group/app bg-surface hover:shadow-popover relative flex flex-col gap-6 rounded-lg p-4 shadow-[inset_0_0_0_1px_var(--border)] transition-[box-shadow,translate,scale,opacity] duration-(--dur-base) hover:-translate-y-0.5 has-[a:active]:scale-(--press-scale)';
+
 	const slide = () => ({ duration: cssMs('--dur-unfold'), easing: quintOut });
 
-	function togglePin(client: AccessibleOidcClient) {
-		pinnedIds.current = pinnedIds.current.includes(client.id)
-			? pinnedIds.current.filter((id) => id !== client.id)
-			: [...pinnedIds.current, client.id];
+	function togglePin(client: AccessibleClient) {
+		savePins(
+			pinnedIds.includes(client.id)
+				? pinnedIds.filter((id) => id !== client.id)
+				: [...pinnedIds, client.id]
+		);
 	}
 
 	// Dragging a pinned tile reorders the pins live, and a drag that ends outside the tiles or is cancelled restores the order it started with
@@ -202,9 +230,9 @@
 	let placeholderId = $state<string | null>(null);
 	let idsBeforeDrag: string[] = [];
 
-	function onPinDragStart(e: DragEvent, client: AccessibleOidcClient) {
+	function onPinDragStart(e: DragEvent, client: AccessibleClient) {
 		draggedId = client.id;
-		idsBeforeDrag = pinnedIds.current;
+		idsBeforeDrag = pinnedIds;
 		e.dataTransfer!.effectAllowed = 'move';
 		e.dataTransfer!.setData('text/uri-list', client.launchURL!);
 		// The browser snapshots the tile for the drag image after this handler, so it only turns into a placeholder from the next frame
@@ -226,21 +254,24 @@
 				y >= li.offsetTop &&
 				y < li.offsetTop + li.offsetHeight
 		)?.dataset.id;
-		if (!target || target === draggedId) return;
+		// In the tile grid only pinned apps take part, so a pinned tile never moves among the unpinned ones
+		if (!target || target === draggedId || !pinnedIds.includes(target)) return;
 
 		// Moving within the full list keeps the hidden pins of unlisted apps in place
-		const ids = pinnedIds.current.filter((id) => id !== draggedId);
-		ids.splice(pinnedIds.current.indexOf(target), 0, draggedId);
-		pinnedIds.current = ids;
+		const ids = pinnedIds.filter((id) => id !== draggedId);
+		ids.splice(pinnedIds.indexOf(target), 0, draggedId);
+		pinnedIds = ids;
 	}
 
 	function onPinDragEnd(e: DragEvent) {
-		if (e.dataTransfer?.dropEffect === 'none') pinnedIds.current = idsBeforeDrag;
+		// Only a drop saves, since the pins already moved while dragging
+		if (e.dataTransfer?.dropEffect === 'none') pinnedIds = idsBeforeDrag;
+		else if (pinnedIds.join() !== idsBeforeDrag.join()) savePins(pinnedIds, idsBeforeDrag);
 		draggedId = null;
 		placeholderId = null;
 	}
 
-	function revoke(client: AccessibleOidcClient) {
+	function revoke(client: AccessibleClient) {
 		openConfirmDialog({
 			title: m.revoke_app_access_title({ name: client.name, appName: $appConfigStore.appName }),
 			message: { message: m.revoke_access_description, inputs: { clientName: client.name } },
@@ -262,8 +293,13 @@
 	}
 </script>
 
-{#snippet appRow(client: AccessibleOidcClient)}
-	<OidcClientAvatar id={client.id} name={client.name} hasLogo={client.hasLogo} size={32} />
+{#snippet appRow(client: AccessibleClient)}
+	<ClientAvatar
+		id={client.id}
+		name={client.name}
+		hasLogo={client.hasLogo || client.hasDarkLogo}
+		size={32}
+	/>
 	{#if client.launchURL}
 		<a
 			href={client.launchURL}
@@ -278,11 +314,64 @@
 	{/if}
 	<AppMenu
 		{client}
-		pinned={pinnedIds.current.includes(client.id)}
+		pinned={pinnedIds.includes(client.id)}
 		onTogglePin={client.launchURL ? () => togglePin(client) : undefined}
 		onRevoke={revoke}
 		class="opacity-0 group-focus-within/app:opacity-100 group-hover/app:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
 	/>
+{/snippet}
+
+<!-- In the pinned row every tile is pinned, while the tile grid marks the pinned ones -->
+{#snippet appTile(client: AccessibleClient, inPinnedRow: boolean)}
+	{@const pinned = inPinnedRow || pinnedIds.includes(client.id)}
+	<div class="flex items-start justify-between">
+		<ClientAvatar
+			id={client.id}
+			name={client.name}
+			hasLogo={client.hasLogo || client.hasDarkLogo}
+			size={40}
+		/>
+		<AppMenu
+			{client}
+			{pinned}
+			onTogglePin={() => togglePin(client)}
+			onRevoke={revoke}
+			class="-me-1.5 -mt-1.5 opacity-0 group-focus-within/app:opacity-100 group-hover/app:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
+		/>
+	</div>
+	<div class="flex min-w-0 flex-col">
+		<div class="flex min-w-0 items-center gap-1.5">
+			<!-- The name link stretches over the whole tile so the tile is one hit target, and the menu button sits above it -->
+			<!-- It is not draggable itself so a drag on it moves the tile instead of the link -->
+			<a
+				href={client.launchURL}
+				draggable="false"
+				target="_blank"
+				rel="noopener noreferrer"
+				class="text-control text-fg focus-visible:after:outline-ring truncate font-medium outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:outline-2"
+			>
+				{client.name}
+			</a>
+			{#if pinned && !inPinnedRow}
+				<PinIcon role="img" aria-label={m.pinned()} class="text-fg-muted size-3.5 shrink-0" />
+			{/if}
+		</div>
+		<span class="text-caption text-fg-muted truncate">
+			{client.lastUsedAt
+				? m.app_used_ago({ time: formatRelativeTime(client.lastUsedAt) })
+				: m.not_signed_in_yet()}
+		</span>
+	</div>
+{/snippet}
+
+{#snippet dismissButton(onclick: () => void)}
+	<button
+		{onclick}
+		aria-label={m.dismiss()}
+		class="text-fg-muted hover:bg-fill-hover hover:text-fg focus-visible:outline-ring grid size-6 shrink-0 place-items-center rounded-xs transition-colors focus-visible:outline-2"
+	>
+		<CloseIcon class="size-3.5" />
+	</button>
 {/snippet}
 
 {#snippet noMatchesLine()}
@@ -308,7 +397,7 @@
 		{/each}
 	</ul>
 	{#if authorizedClients.pagination.currentPage < authorizedClients.pagination.totalPages}
-		<Button variant="ghost" class="mt-3 -ml-3" onclick={loadMoreOtherApps}>
+		<Button variant="ghost" class="-ms-3 mt-3" onclick={loadMoreOtherApps}>
 			{m.show_more_apps()}
 		</Button>
 	{/if}
@@ -321,7 +410,7 @@
 <header class="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
 	<div class="flex min-w-0 flex-col gap-1">
 		<h1 class="font-display text-display-l text-fg max-sm:text-display-m wrap-anywhere">
-			{greeting($userStore?.firstName ?? '')}
+			{greeting($userStore?.firstName || $userStore?.displayName || $userStore?.username || '')}
 		</h1>
 		{#if hasLaunchableApps}
 			<p class="text-body text-fg-muted">{m.where_would_you_like_to_go()}</p>
@@ -343,7 +432,7 @@
 			</InputGroup.Root>
 			<DropdownMenu.Root>
 				<DropdownMenu.Trigger
-					class={buttonVariants({ variant: 'secondary', size: 'icon', class: 'shrink-0' })}
+					class={cn(buttonVariants({ variant: 'secondary', size: 'icon' }), 'shrink-0')}
 					aria-label={m.sort_by()}
 				>
 					<SortIcon />
@@ -372,7 +461,7 @@
 				<div
 					class="bg-surface flex min-h-[140px] flex-col gap-2 rounded-md p-4 shadow-[inset_0_0_0_1px_var(--border)]"
 				>
-					<div class="bg-fill-selected mb-1 size-10 rounded-[8px]"></div>
+					<div class="bg-fill-selected rounded-tile-8 mb-1 size-10"></div>
 					<div class="bg-fill-selected h-2 max-w-full rounded-xs {name}"></div>
 					<div class="bg-fill-selected h-1.5 w-16 rounded-xs"></div>
 				</div>
@@ -383,7 +472,7 @@
 				<h2 class="text-title">{m.connect_your_first_app()}</h2>
 				<p class="text-body text-fg-muted max-w-[380px]">{m.no_apps_yet_admin_description()}</p>
 				<div class="mt-4 flex flex-wrap items-center justify-center gap-4">
-					<Button href="/settings/admin/oidc-clients?new">
+					<Button href="/settings/admin/clients?new">
 						<PlusIcon />
 						{m.connect_an_app()}
 					</Button>
@@ -395,7 +484,7 @@
 						rel="noreferrer"
 					>
 						{m.docs()}
-						<ArrowUpRightIcon />
+						<ArrowUpRightIcon class="rtl:-scale-x-100" />
 					</Button>
 				</div>
 			{:else}
@@ -405,13 +494,14 @@
 		</div>
 	</div>
 {:else if !hasLaunchableApps}
-	{#if $userStore?.isAdmin}
+	{#if $userStore?.isAdmin && !launchUrlHintDismissed.current}
 		<div
 			class="text-control text-fg-muted border-border-strong mt-10 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-dashed px-4 py-5"
 		>
 			<LinkIcon class="size-5 shrink-0" />
 			<p class="min-w-0 flex-1">{m.no_launch_url_admin_hint()}</p>
-			<a class="inline-link shrink-0" href="/settings/admin/oidc-clients">{m.oidc_clients()}</a>
+			<a class="inline-link shrink-0" href="/settings/admin/clients">{m.clients()}</a>
+			{@render dismissButton(() => (launchUrlHintDismissed.current = true))}
 		</div>
 	{/if}
 	<section class="mt-10" aria-labelledby="apps-other">
@@ -423,107 +513,98 @@
 		{@render otherAppsList()}
 	</section>
 {:else}
-	{#if !searchValue && clients.data.length > 0}
-		<section class="mt-10" aria-labelledby="apps-pinned">
-			<h2 id="apps-pinned" class="text-heading text-fg mb-3">{m.pinned()}</h2>
-			<!-- The list stays mounted while empty so the first pin and the last unpin still animate -->
+	{#if showAsTiles}
+		<section class="mt-10">
+			{#if noMatches}
+				{@render noMatchesLine()}
+			{/if}
 			<ul
+				aria-label={m.all_apps()}
 				class="relative grid grid-cols-2 gap-3 lg:grid-cols-4"
 				ondragover={onPinDragOver}
 				ondrop={(e) => e.preventDefault()}
 			>
-				{#each pinnedApps as client (client.id)}
+				{#each tileApps as client (client.id)}
 					<li
-						in:receive={{ key: client.id }}
-						out:send={{ key: client.id }}
 						animate:flip={slide()}
 						data-id={client.id}
-						draggable={pinnedApps.length > 1}
+						draggable={pinnedApps.length > 1 && pinnedIds.includes(client.id)}
 						ondragstart={(e) => onPinDragStart(e, client)}
 						ondragend={onPinDragEnd}
-						class={[
-							'group/app bg-surface hover:shadow-popover relative flex flex-col gap-6 rounded-lg p-4 shadow-[inset_0_0_0_1px_var(--border)] transition-[box-shadow,translate,scale,opacity] duration-(--dur-base) hover:-translate-y-0.5 has-[a:active]:scale-(--press-scale)',
-							placeholderId === client.id && 'opacity-40'
-						]}
+						class={[tileClass, placeholderId === client.id && 'opacity-40']}
 					>
-						<div class="flex items-start justify-between">
-							<OidcClientAvatar
-								id={client.id}
-								name={client.name}
-								hasLogo={client.hasLogo}
-								size={40}
-							/>
-							<AppMenu
-								{client}
-								pinned
-								onTogglePin={() => togglePin(client)}
-								onRevoke={revoke}
-								class="-me-1.5 -mt-1.5 opacity-0 group-focus-within/app:opacity-100 group-hover/app:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
-							/>
-						</div>
-						<div class="flex min-w-0 flex-col">
-							<!-- The name link stretches over the whole tile so the tile is one hit target, and the menu button sits above it -->
-							<!-- It is not draggable itself so a drag on it moves the tile instead of the link -->
-							<a
-								href={client.launchURL}
-								draggable="false"
-								target="_blank"
-								rel="noopener noreferrer"
-								class="text-control text-fg focus-visible:after:outline-ring truncate font-medium outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:outline-2"
-							>
-								{client.name}
-							</a>
-							<span class="text-caption text-fg-muted truncate">
-								{client.lastUsedAt
-									? m.app_used_ago({
-											time: formatDistanceToNow(client.lastUsedAt, { addSuffix: true })
-										})
-									: m.not_signed_in_yet()}
-							</span>
-						</div>
+						{@render appTile(client, false)}
 					</li>
 				{/each}
 			</ul>
-			{#if pinnedApps.length === 0}
-				<div
-					class="text-control text-fg-muted border-border-strong transition-motion flex items-center gap-3 rounded-lg border border-dashed px-4 py-5 duration-(--dur-slow) starting:opacity-0"
+		</section>
+	{:else}
+		{#if !searchValue && clients.data.length > 0 && (pinnedApps.length > 0 || !pinHintDismissed.current)}
+			<section class="mt-10" aria-labelledby="apps-pinned">
+				<h2 id="apps-pinned" class="text-heading text-fg mb-3">{m.pinned()}</h2>
+				<!-- The list stays mounted while empty so the first pin and the last unpin still animate -->
+				<ul
+					class="relative grid grid-cols-2 gap-3 lg:grid-cols-4"
+					ondragover={onPinDragOver}
+					ondrop={(e) => e.preventDefault()}
 				>
-					<PinIcon class="size-5 shrink-0" />
-					<p>{m.pin_apps_hint()}</p>
-				</div>
-			{/if}
-		</section>
-	{/if}
-
-	{#if searchValue || listedApps.length > 0 || hasMoreApps}
-		<section class="mt-10" aria-labelledby="apps-all">
-			<h2 id="apps-all" class="text-heading text-fg mb-3">{m.all_apps()}</h2>
-
-			{#if noMatches}
-				{@render noMatchesLine()}
-			{/if}
-
-			<ul
-				aria-label={m.all_apps()}
-				class="relative grid grid-cols-1 gap-x-3 sm:grid-cols-2 lg:grid-cols-3"
-			>
-				{#each listedApps as client (client.id)}
-					<li
-						in:receive={{ key: client.id }}
-						out:send={{ key: client.id }}
-						animate:flip={slide()}
-						class="group/app hover:bg-fill-hover relative -mx-2 flex min-h-14 items-center gap-3 rounded-md px-2"
+					{#each pinnedApps as client (client.id)}
+						<li
+							in:receive={{ key: client.id }}
+							out:send={{ key: client.id }}
+							animate:flip={slide()}
+							data-id={client.id}
+							draggable={pinnedApps.length > 1}
+							ondragstart={(e) => onPinDragStart(e, client)}
+							ondragend={onPinDragEnd}
+							class={[tileClass, placeholderId === client.id && 'opacity-40']}
+						>
+							{@render appTile(client, true)}
+						</li>
+					{/each}
+				</ul>
+				{#if pinnedApps.length === 0}
+					<div
+						class="text-control text-fg-muted border-border-strong transition-motion flex items-center gap-3 rounded-lg border border-dashed px-4 py-5 duration-(--dur-slow) starting:opacity-0"
 					>
-						{@render appRow(client)}
-					</li>
-				{/each}
-			</ul>
-			{#if hasMoreApps}
-				<Button variant="ghost" class="mt-3 -ml-3" onclick={loadMoreApps}>
-					{m.show_more_apps()}
-				</Button>
-			{/if}
-		</section>
+						<PinIcon class="size-5 shrink-0" />
+						<p class="min-w-0 flex-1">{m.pin_apps_hint()}</p>
+						{@render dismissButton(() => (pinHintDismissed.current = true))}
+					</div>
+				{/if}
+			</section>
+		{/if}
+
+		{#if searchValue || listedApps.length > 0 || hasMoreApps}
+			<section class="mt-10" aria-labelledby="apps-all">
+				<h2 id="apps-all" class="text-heading text-fg mb-3">{m.all_apps()}</h2>
+
+				{#if noMatches}
+					{@render noMatchesLine()}
+				{/if}
+
+				<ul
+					aria-label={m.all_apps()}
+					class="relative grid grid-cols-1 gap-x-3 sm:grid-cols-2 lg:grid-cols-3"
+				>
+					{#each listedApps as client (client.id)}
+						<li
+							in:receive={{ key: client.id }}
+							out:send={{ key: client.id }}
+							animate:flip={slide()}
+							class="group/app hover:bg-fill-hover relative -mx-2 flex min-h-14 items-center gap-3 rounded-md px-2"
+						>
+							{@render appRow(client)}
+						</li>
+					{/each}
+				</ul>
+				{#if hasMoreApps}
+					<Button variant="ghost" class="-ms-3 mt-3" onclick={loadMoreApps}>
+						{m.show_more_apps()}
+					</Button>
+				{/if}
+			</section>
+		{/if}
 	{/if}
 
 	{#if otherApps.length > 0}

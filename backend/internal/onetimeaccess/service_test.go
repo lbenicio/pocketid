@@ -3,6 +3,8 @@ package onetimeaccess
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -31,7 +33,9 @@ func (f *fakeSessionCreator) Create(_ context.Context, _, _, _, _ string, _ time
 	return "session-token", nil
 }
 
+// fakeAuditLogger is safe to call from the background work that sends login codes
 type fakeAuditLogger struct {
+	mu            sync.Mutex
 	events        []auditlogs.Event
 	notifications []auditlogs.SignInResult
 	createFails   bool
@@ -41,11 +45,15 @@ func (f *fakeAuditLogger) Create(_ context.Context, event auditlogs.Event, _, _,
 	if f.createFails {
 		return auditlogs.AuditLog{}, false
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.events = append(f.events, event)
 	return auditlogs.AuditLog{}, true
 }
 
 func (f *fakeAuditLogger) Record(_ context.Context, event auditlogs.Event, _ auditlogs.Origin, _ string, _ auditlogs.Data, _ *gorm.DB) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.events = append(f.events, event)
 }
 
@@ -70,7 +78,11 @@ func (f *fakeEmailSender) SendOneTimeAccessEmail(_ context.Context, _ *appconfig
 	return nil
 }
 
-func (f *fakeEmailSender) SendLoginCodesOff(_ context.Context, _ *appconfig.AppConfigModel, _, userEmail string, _ *string) error {
+func (f *fakeEmailSender) SendLoginCodesOff(_ context.Context, _ *appconfig.AppConfigModel, _, userEmail string, _ *string, forAdmin bool) error {
+	if forAdmin {
+		f.record("admin codes off to " + userEmail)
+		return nil
+	}
 	f.record("codes off to " + userEmail)
 	return nil
 }
@@ -123,7 +135,7 @@ func TestRequestOneTimeAccessEmailDoesNotWaitForRegisteredUser(t *testing.T) {
 	testutils.CreateUser(t, db, &model.User{Username: "registered", Email: new("registered@example.com")})
 
 	dbConfig := appconfig.NewTestConfig(nil)
-	dbConfig.EmailOneTimeAccessAsUnauthenticatedEnabled = "true"
+	dbConfig.EmailLoginCodes = appconfig.EmailLoginCodesEnabled
 	done := make(chan error)
 	go func() {
 		_, err := svc.RequestOneTimeAccessEmailAsUnauthenticatedUser(t.Context(), dbConfig, "registered@example.com", "", auditlogs.Origin{})
@@ -359,8 +371,13 @@ func TestLoginCodesForAdminsRequireSudoModeFromSessions(t *testing.T) {
 	session := auditlogs.Origin{Principal: authz.Principal{Kind: authz.KindSession, Scopes: authz.NewScopeSet(authz.UsersLoginCodes, authz.AdminAccessWrite)}}
 	_, err := svc.CreateToken(t.Context(), admin.ID, time.Minute, session)
 	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
-	_, err = svc.CreateToken(t.Context(), member.ID, time.Minute, session)
+	token, err := svc.CreateToken(t.Context(), member.ID, time.Minute, session)
 	require.NoError(t, err)
+
+	// Without sudo mode the code for a regular user stops working once they become an admin
+	require.NoError(t, db.Model(&member).Update("is_admin", true).Error)
+	_, _, err = svc.ExchangeToken(t.Context(), appconfig.NewTestConfig(nil), token, "", "1.2.3.4", "test-agent", "", false)
+	require.True(t, apperror.IsCode(err, apperror.CodeTokenInvalidOrExpired), err)
 
 	session.Principal.SudoUntil = time.Now().Add(time.Minute)
 	_, err = svc.CreateToken(t.Context(), admin.ID, time.Minute, session)
@@ -373,10 +390,10 @@ func TestRequestOneTimeAccessEmailTellsUserWhoTurnedOffEmailCodes(t *testing.T) 
 	testutils.CreateUser(t, db, &model.User{Username: "allowed", Email: new("allowed@example.com")})
 	passkeysOnly := model.User{Username: "passkeys-only", Email: new("passkeys-only@example.com")}
 	require.NoError(t, db.Create(&passkeysOnly).Error)
-	require.NoError(t, db.Create(&model.UserPreference{UserID: passkeysOnly.ID, SignInNotifications: model.SignInNotificationsUnrecognizedBrowser, APIKeyExpiryEmails: true}).Error)
+	require.NoError(t, db.Create(&model.UserPreference{UserID: passkeysOnly.ID, SignInNotifications: model.SignInNotificationsUnrecognizedBrowser, APIKeyExpiryEmails: true, EmailLoginCodes: new(false)}).Error)
 
 	dbConfig := appconfig.NewTestConfig(nil)
-	dbConfig.EmailOneTimeAccessAsUnauthenticatedEnabled = "true"
+	dbConfig.EmailLoginCodes = appconfig.EmailLoginCodesEnabled
 	for _, email := range []string{"allowed@example.com", "passkeys-only@example.com"} {
 		_, err := svc.RequestOneTimeAccessEmailAsUnauthenticatedUser(t.Context(), dbConfig, email, "", auditlogs.Origin{})
 		require.NoError(t, err)
@@ -386,4 +403,38 @@ func TestRequestOneTimeAccessEmailTellsUserWhoTurnedOffEmailCodes(t *testing.T) 
 	// Only the user who still allows email login codes gets one, and the other learns that someone asked
 	require.Equal(t, []auditlogs.Event{auditlogs.EventLoginCodeCreated}, auditLog.events)
 	require.ElementsMatch(t, []string{"code to allowed@example.com", "codes off to passkeys-only@example.com"}, svc.emailSender.(*fakeEmailSender).sent)
+}
+
+// A user who never chose follows the mode, while an admin gets the admin notice instead of a code as long as admins are left out
+func TestRequestOneTimeAccessEmailFollowsTheMode(t *testing.T) {
+	for _, tt := range []struct {
+		mode      string
+		forAdmins bool
+		want      []string
+	}{
+		{appconfig.EmailLoginCodesEnabled, false, []string{"admin codes off to admin@example.com", "code to user@example.com", "code to opted-in@example.com"}},
+		{appconfig.EmailLoginCodesOptIn, false, []string{"admin codes off to admin@example.com", "codes off to user@example.com", "code to opted-in@example.com"}},
+		{appconfig.EmailLoginCodesOptIn, true, []string{"codes off to admin@example.com", "codes off to user@example.com", "code to opted-in@example.com"}},
+	} {
+		t.Run(fmt.Sprintf("%s for admins %t", tt.mode, tt.forAdmins), func(t *testing.T) {
+			db := testutils.NewDatabaseForTest(t)
+			svc, _, _ := newServiceForTest(t, db)
+			testutils.CreateUser(t, db, &model.User{Username: "admin", Email: new("admin@example.com"), IsAdmin: true})
+			testutils.CreateUser(t, db, &model.User{Username: "user", Email: new("user@example.com")})
+			optedIn := model.User{Username: "opted-in", Email: new("opted-in@example.com")}
+			testutils.CreateUser(t, db, &optedIn)
+			require.NoError(t, db.Model(&model.UserPreference{}).Where("user_id = ?", optedIn.ID).Update("email_login_codes", true).Error)
+
+			dbConfig := appconfig.NewTestConfig(nil)
+			dbConfig.EmailLoginCodes = appconfig.AppConfigValue(tt.mode)
+			dbConfig.EmailLoginCodesForAdmins = appconfig.AppConfigValue(strconv.FormatBool(tt.forAdmins))
+			for _, email := range []string{"admin@example.com", "user@example.com", "opted-in@example.com"} {
+				_, err := svc.RequestOneTimeAccessEmailAsUnauthenticatedUser(t.Context(), dbConfig, email, "", auditlogs.Origin{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, background.Wait(t.Context()))
+
+			require.ElementsMatch(t, tt.want, svc.emailSender.(*fakeEmailSender).sent)
+		})
+	}
 }

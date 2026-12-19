@@ -12,6 +12,9 @@ import (
 // user has to restart the authorization flow.
 const interactionSessionLifetime = time.Hour
 
+// maxInteractionParametersSize bounds the request parameters an interaction stores, at the 8 KiB request line most proxies accept
+const maxInteractionParametersSize = 8 << 10
+
 type interactionSessionService struct {
 	db *gorm.DB
 }
@@ -49,7 +52,7 @@ func (s *interactionSessionService) get(ctx context.Context, id string) (Interac
 
 	// The client is loaded here without going through Store.GetClient, so a client disabled mid-interaction must be refused before the consent step records an authorization
 	if interactionSession.Client.Disabled {
-		return InteractionSession{}, apperror.OidcClientDisabled()
+		return InteractionSession{}, apperror.ClientDisabled()
 	}
 
 	return interactionSession, nil

@@ -165,6 +165,7 @@ func registerGlobalMiddleware(r *gin.Engine) {
 	r.Use(middleware.NewCacheControlMiddleware().Add())
 	r.Use(middleware.NewCorsMiddleware().Add())
 	r.Use(middleware.NewCspMiddleware().Add())
+	r.Use(middleware.StrictTransportSecurityMiddleware(common.EnvConfig.AppURL))
 	r.Use(middleware.NewErrorHandlerMiddleware().Add())
 	r.Use(middleware.NewCrossOriginProtectionMiddleware(common.EnvConfig.AppURL).Add())
 }
@@ -172,11 +173,16 @@ func registerGlobalMiddleware(r *gin.Engine) {
 // registerTools collects the MCP tools of every package, the way registerRoutes collects their routes
 func registerTools(t *mcp.Tools, svc *services) {
 	svc.usersModule.RegisterTools(t)
+	svc.sessionModule.RegisterTools(t, svc.usersModule.RequireAdminAccessFor)
 	svc.userGroupsModule.RegisterTools(t)
 	svc.oidcModule.RegisterTools(t)
+	svc.claimMappingPolicyModule.RegisterTools(t)
 	svc.oneTimeAccessModule.RegisterTools(t)
 	svc.userSignUpModule.RegisterTools(t)
 	svc.auditLogsModule.RegisterTools(t)
+	svc.appConfigService.RegisterTools(t)
+	svc.apiModule.RegisterTools(t)
+	svc.customClaimsModule.RegisterTools(t)
 }
 
 func registerRoutes(r *gin.Engine, svc *services, auth *authz.Middleware, rateLimitServices map[string]*ratelimit.RateLimitService, draining *atomic.Bool) error {
@@ -209,7 +215,8 @@ func registerRoutes(r *gin.Engine, svc *services, auth *authz.Middleware, rateLi
 
 	svc.apiKeyModule.RegisterRoutes(apiRouter)
 	svc.sessionModule.RegisterRoutes(apiRouter, protectAdmins)
-	svc.webauthnModule.RegisterRoutes(apiRouter,
+	svc.webauthnModule.RegisterRoutes(baseRouter, apiRouter,
+		rateLimitMiddleware.Add(middleware.RateLimitWebauthnLoginStart),
 		rateLimitMiddleware.Add(middleware.RateLimitWebauthnLogin),
 		rateLimitMiddleware.Add(middleware.RateLimitWebauthnReauthenticate),
 	)
@@ -237,7 +244,7 @@ func registerRoutes(r *gin.Engine, svc *services, auth *authz.Middleware, rateLi
 		rateLimitMiddleware.Add(middleware.RateLimitOneTimeAccessEmail),
 	)
 	svc.emailVerificationModule.RegisterRoutes(apiRouter, rateLimitMiddleware.Add(middleware.RateLimitVerifyEmail))
-	svc.oidcModule.RegisterRoutes(baseRouter, apiRouter, fileSizeLimitMiddleware.Add(2<<20), svc.apiModule.ProtectPocketIDClients("id"))
+	svc.oidcModule.RegisterRoutes(baseRouter, apiRouter, fileSizeLimitMiddleware.Add(2<<20), svc.apiModule.ProtectPocketIDClients("id"), rateLimitMiddleware.Add(middleware.RateLimitAuthorizationRequest))
 	svc.mcpModule.RegisterRoutes(baseRouter)
 
 	if svc.testModule != nil {

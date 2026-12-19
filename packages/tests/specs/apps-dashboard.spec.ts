@@ -35,9 +35,9 @@ test.describe('Dashboard shows only clients where user has access', () => {
 
 	test("User can't see a disabled launchable client", async ({ page }) => {
 		const client = await (
-			await page.request.get(`/api/admin/oidc/clients/${oidcClients.immich.id}`)
+			await page.request.get(`/api/admin/clients/${oidcClients.immich.id}`)
 		).json();
-		const disabled = await page.request.put(`/api/admin/oidc/clients/${client.id}`, {
+		const disabled = await page.request.put(`/api/admin/clients/${client.id}`, {
 			data: { ...client, disabled: true }
 		});
 		expect(disabled.ok()).toBeTruthy();
@@ -72,7 +72,7 @@ test('Show and revoke an app without a launch link', async ({ page }) => {
 	await expect(clientRow).toBeVisible();
 	await expect(clientRow.getByRole('link')).toHaveCount(0);
 	await clientRow.getByRole('button', { name: `Actions for ${client.name}` }).click();
-	await page.getByRole('menuitem', { name: 'Revoke access…' }).click();
+	await page.getByRole('menuitem', { name: 'Revoke access', exact: true }).click();
 	await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke' }).click();
 
 	await expect(page.getByText(`${client.name}’s access revoked`, { exact: true })).toBeVisible();
@@ -92,28 +92,25 @@ test('Launch authorized client', async ({ page }) => {
 
 test('Pin an app and keep it pinned after a reload', async ({ page }) => {
 	const client = oidcClients.nextcloud;
-	const pinned = page.getByRole('region', { name: 'Pinned' }).getByRole('listitem');
+	const actions = () =>
+		app(page, client.name).getByRole('button', { name: `Actions for ${client.name}` });
 
 	await page.goto('/settings/apps');
-	await expect(pinned).toHaveCount(0);
+	await expect(apps(page).first().getByRole('link')).toHaveText(oidcClients.immich.name);
 
-	await apps(page)
-		.filter({ hasText: client.name })
-		.getByRole('button', { name: `Actions for ${client.name}` })
-		.click();
+	// With only a few apps every app is a tile, and a pinned one moves to the front
+	await actions().click();
 	await page.getByRole('menuitem', { name: 'Pin', exact: true }).click();
-	await expect(pinned).toHaveCount(1);
-	await expect(pinned.getByRole('link')).toHaveText(client.name);
-	await expect(apps(page)).toHaveCount(1);
-	await expect(apps(page).filter({ hasText: client.name })).toHaveCount(0);
+	await expect(apps(page).first().getByRole('link')).toHaveText(client.name);
+	await expect(apps(page).first().getByRole('img', { name: 'Pinned' })).toBeVisible();
 
 	await page.reload();
-	await expect(pinned).toHaveCount(1);
+	await expect(apps(page).first().getByRole('link')).toHaveText(client.name);
 
-	await pinned.getByRole('button', { name: `Actions for ${client.name}` }).click();
+	await actions().click();
 	await page.getByRole('menuitem', { name: 'Unpin' }).click();
-	await expect(pinned).toHaveCount(0);
-	await expect(apps(page)).toHaveCount(2);
+	await expect(apps(page).first().getByRole('link')).toHaveText(oidcClients.immich.name);
+	await expect(apps(page).getByRole('img', { name: 'Pinned' })).toHaveCount(0);
 });
 
 test('Sort apps and remember the choice', async ({ page }) => {

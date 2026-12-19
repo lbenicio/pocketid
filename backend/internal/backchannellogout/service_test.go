@@ -23,12 +23,22 @@ import (
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 )
 
-// stubSigner returns a recognizable token so delivery tests can assert what was posted without a real key
+// Session tokens carry the user ID, so the fixture users need UUIDs
+var (
+	user1 = testutils.UserID("user-1")
+	user2 = testutils.UserID("user-2")
+)
+
+// stubSigner returns a recognizable token so delivery tests can assert what was posted and with which algorithm without a real key
 // Logout token contents are covered by TestGenerateLogoutToken
 type stubSigner struct{}
 
-func (stubSigner) GenerateLogoutToken(userID string, clientID string, sessionID string) (string, error) {
-	return "logout-token-" + userID + "-" + clientID + "-" + sessionID, nil
+func (stubSigner) GenerateLogoutToken(userID string, clientID string, sessionID string, alg string) (string, error) {
+	token := "logout-token-" + userID + "-" + clientID + "-" + sessionID
+	if alg != "" {
+		token += "-" + alg
+	}
+	return token, nil
 }
 
 // createGrant stores a refresh token of a grant the user authorized the client in from the given Pocket ID session
@@ -40,7 +50,7 @@ func createGrant(t *testing.T, db *gorm.DB, requestID, userID, clientID, session
 	request := &fosite.Request{
 		ID:           requestID,
 		RequestedAt:  time.Now().UTC(),
-		Client:       oidc.Client{OidcClient: model.OidcClient{Base: model.Base{ID: clientID}}},
+		Client:       oidc.Client{Client: model.Client{Base: model.Base{ID: clientID}}},
 		GrantedScope: append(fosite.Arguments{"openid"}, scopes...),
 		Form:         url.Values{},
 		Session:      session,
@@ -51,28 +61,28 @@ func createGrant(t *testing.T, db *gorm.DB, requestID, userID, clientID, session
 func seedFixtures(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: "user-1"}, Username: "user1"}).Error)
-	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: "user-2"}, Username: "user2"}).Error)
+	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: user1}, Username: "user1"}).Error)
+	require.NoError(t, db.Create(&model.User{Base: model.Base{ID: user2}, Username: "user2"}).Error)
 
 	group := model.UserGroup{Base: model.Base{ID: "group-1"}, Name: "group1", FriendlyName: "Group 1"}
 	require.NoError(t, db.Create(&group).Error)
-	require.NoError(t, db.Model(&group).Association("Users").Append(&model.User{Base: model.Base{ID: "user-1"}}))
+	require.NoError(t, db.Model(&group).Association("Users").Append(&model.User{Base: model.Base{ID: user1}}))
 
 	// An unrestricted client with a back-channel logout URL
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:                 model.Base{ID: "client-open"},
 		Name:                 "Open Client",
 		BackchannelLogoutURL: "https://open.example.com/logout",
 	}).Error)
 
 	// An unrestricted client without a back-channel logout URL
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base: model.Base{ID: "client-silent"},
 		Name: "Silent Client",
 	}).Error)
 
 	// A group-restricted client that allows group-1
-	restricted := model.OidcClient{
+	restricted := model.Client{
 		Base:                 model.Base{ID: "client-restricted"},
 		Name:                 "Restricted Client",
 		IsGroupRestricted:    true,
@@ -82,9 +92,9 @@ func seedFixtures(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Model(&restricted).Association("AllowedUserGroups").Append(&model.UserGroup{Base: model.Base{ID: "group-1"}}))
 
 	for _, clientID := range []string{"client-open", "client-silent", "client-restricted"} {
-		require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{UserID: "user-1", ClientID: clientID}).Error)
+		require.NoError(t, db.Create(&model.UserAuthorizedClient{UserID: user1, ClientID: clientID}).Error)
 	}
-	require.NoError(t, db.Create(&model.UserAuthorizedOidcClient{UserID: "user-2", ClientID: "client-restricted"}).Error)
+	require.NoError(t, db.Create(&model.UserAuthorizedClient{UserID: user2, ClientID: "client-restricted"}).Error)
 }
 
 func TestService_AuthorizationsForUsers(t *testing.T) {
@@ -92,7 +102,7 @@ func TestService_AuthorizationsForUsers(t *testing.T) {
 	seedFixtures(t, db)
 	s := &Service{db: db}
 
-	targets, err := s.authorizationsForUsers(t.Context(), db, []string{"user-1"})
+	targets, err := s.authorizationsForUsers(t.Context(), db, []string{user1})
 	require.NoError(t, err)
 
 	// The client without a back-channel logout URL must not be returned
@@ -103,19 +113,19 @@ func TestService_AuthorizationsForUsers(t *testing.T) {
 	}
 	assert.Equal(t, "https://open.example.com/logout", byClient["client-open"].LogoutURL)
 	assert.Equal(t, "https://restricted.example.com/logout", byClient["client-restricted"].LogoutURL)
-	assert.Equal(t, "user-1", byClient["client-open"].UserID)
+	assert.Equal(t, user1, byClient["client-open"].UserID)
 }
 
 func TestService_AuthorizationsCarryGrantSessions(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	seedFixtures(t, db)
 	s := &Service{db: db}
-	createGrant(t, db, "open-1", "user-1", "client-open", "session-1")
-	createGrant(t, db, "open-2", "user-1", "client-open", "session-2")
-	createGrant(t, db, "open-other-user", "user-2", "client-open", "session-3")
-	createGrant(t, db, "restricted-device", "user-1", "client-restricted", "")
+	createGrant(t, db, "open-1", user1, "client-open", "session-1")
+	createGrant(t, db, "open-2", user1, "client-open", "session-2")
+	createGrant(t, db, "open-other-user", user2, "client-open", "session-3")
+	createGrant(t, db, "restricted-device", user1, "client-restricted", "")
 
-	authorizations, err := s.authorizationsForUsers(t.Context(), db, []string{"user-1"})
+	authorizations, err := s.authorizationsForUsers(t.Context(), db, []string{user1})
 	require.NoError(t, err)
 	sessionIDsByClient := map[string][]string{}
 	for _, a := range authorizations {
@@ -131,21 +141,21 @@ func TestService_AuthorizationsForAuthorization(t *testing.T) {
 	s := &Service{db: db}
 
 	t.Run("returns the authorized client", func(t *testing.T) {
-		targets, err := s.authorizationsForAuthorization(t.Context(), db, "user-1", "client-open")
+		targets, err := s.authorizationsForAuthorization(t.Context(), db, user1, "client-open")
 		require.NoError(t, err)
 		require.Len(t, targets, 1)
-		assert.Equal(t, "user-1", targets[0].UserID)
+		assert.Equal(t, user1, targets[0].UserID)
 		assert.Equal(t, "https://open.example.com/logout", targets[0].LogoutURL)
 	})
 
 	t.Run("returns nothing for a client without a back-channel logout URL", func(t *testing.T) {
-		targets, err := s.authorizationsForAuthorization(t.Context(), db, "user-1", "client-silent")
+		targets, err := s.authorizationsForAuthorization(t.Context(), db, user1, "client-silent")
 		require.NoError(t, err)
 		assert.Empty(t, targets)
 	})
 
 	t.Run("returns nothing for a client the user has not authorized", func(t *testing.T) {
-		targets, err := s.authorizationsForAuthorization(t.Context(), db, "user-2", "client-open")
+		targets, err := s.authorizationsForAuthorization(t.Context(), db, user2, "client-open")
 		require.NoError(t, err)
 		assert.Empty(t, targets)
 	})
@@ -161,7 +171,7 @@ func TestService_AuthorizationsForClient(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, targets, 2)
 		userIDs := []string{targets[0].UserID, targets[1].UserID}
-		assert.ElementsMatch(t, []string{"user-1", "user-2"}, userIDs)
+		assert.ElementsMatch(t, []string{user1, user2}, userIDs)
 		assert.Equal(t, "https://restricted.example.com/logout", targets[0].LogoutURL)
 	})
 
@@ -178,17 +188,17 @@ func TestService_AuthorizationsForLostGroupAccess(t *testing.T) {
 	s := &Service{db: db}
 
 	t.Run("member of an allowed group is not returned", func(t *testing.T) {
-		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{"user-1"}, "")
+		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{user1}, "")
 		require.NoError(t, err)
 		assert.Empty(t, targets)
 	})
 
 	t.Run("user outside every allowed group is returned for restricted clients only", func(t *testing.T) {
-		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{"user-2"}, "")
+		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{user2}, "")
 		require.NoError(t, err)
 		require.Len(t, targets, 1)
 		assert.Equal(t, "client-restricted", targets[0].ClientID)
-		assert.Equal(t, "user-2", targets[0].UserID)
+		assert.Equal(t, user2, targets[0].UserID)
 		assert.Equal(t, "https://restricted.example.com/logout", targets[0].LogoutURL)
 	})
 
@@ -196,7 +206,7 @@ func TestService_AuthorizationsForLostGroupAccess(t *testing.T) {
 		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, nil, "client-restricted")
 		require.NoError(t, err)
 		require.Len(t, targets, 1)
-		assert.Equal(t, "user-2", targets[0].UserID)
+		assert.Equal(t, user2, targets[0].UserID)
 	})
 
 	t.Run("no filters matches nothing instead of every user", func(t *testing.T) {
@@ -207,7 +217,7 @@ func TestService_AuthorizationsForLostGroupAccess(t *testing.T) {
 
 	t.Run("removing the user from the group makes their restricted client a target", func(t *testing.T) {
 		require.NoError(t, db.Model(&model.UserGroup{Base: model.Base{ID: "group-1"}}).Association("Users").Clear())
-		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{"user-1"}, "")
+		targets, err := s.authorizationsForLostGroupAccess(t.Context(), db, []string{user1}, "")
 		require.NoError(t, err)
 		require.Len(t, targets, 1)
 		assert.Equal(t, "client-restricted", targets[0].ClientID)
@@ -220,7 +230,7 @@ func TestService_PrepareUserNotifications(t *testing.T) {
 	s := &Service{db: db}
 
 	t.Run("returns a notify function for a user with targets", func(t *testing.T) {
-		notify, err := s.PrepareUserNotifications(t.Context(), db, []string{"user-1"})
+		notify, err := s.PrepareUserNotifications(t.Context(), db, []string{user1})
 		require.NoError(t, err)
 		require.NotNil(t, notify)
 	})
@@ -254,7 +264,7 @@ func newServiceWithReceiver(t *testing.T, db *gorm.DB) (*Service, *session.Modul
 	}))
 	t.Cleanup(server.Close)
 	for _, clientID := range []string{"client-open", "client-restricted"} {
-		require.NoError(t, db.Model(&model.OidcClient{}).Where("id = ?", clientID).Update("backchannel_logout_url", server.URL).Error)
+		require.NoError(t, db.Model(&model.Client{}).Where("id = ?", clientID).Update("backchannel_logout_url", server.URL).Error)
 	}
 
 	var s *Service
@@ -289,16 +299,18 @@ func TestService_SessionsEnded(t *testing.T) {
 	seedFixtures(t, db)
 	s, _, received := newServiceWithReceiver(t, db)
 
-	createGrant(t, db, "open", "user-1", "client-open", "ended-session")
-	createGrant(t, db, "restricted", "user-1", "client-restricted", "ended-session", "offline_access")
-	createGrant(t, db, "silent", "user-1", "client-silent", "ended-session")
-	createGrant(t, db, "other-session", "user-1", "client-open", "other-session")
+	createGrant(t, db, "open", user1, "client-open", "ended-session")
+	createGrant(t, db, "restricted", user1, "client-restricted", "ended-session", "offline_access")
+	createGrant(t, db, "silent", user1, "client-silent", "ended-session")
+	createGrant(t, db, "other-session", user1, "client-open", "other-session")
+	require.NoError(t, db.Model(&model.Client{}).Where("id = ?", "client-open").Update("token_signing_alg", "ES256").Error)
 
-	s.SessionsEnded(t.Context(), "user-1", []string{"ended-session"})
+	s.SessionsEnded(t.Context(), user1, []string{"ended-session"})
 
+	// A client with its own algorithm receives a logout token signed with it
 	assert.ElementsMatch(t, []string{
-		"logout-token-user-1-client-open-ended-session",
-		"logout-token-user-1-client-restricted-ended-session",
+		"logout-token-" + user1 + "-client-open-ended-session-ES256",
+		"logout-token-" + user1 + "-client-restricted-ended-session",
 	}, receiveLogoutTokens(t, received, 2))
 
 	var refreshTokens []oidc.OAuth2Session
@@ -315,20 +327,20 @@ func TestService_NotifyUser(t *testing.T) {
 	seedFixtures(t, db)
 	s, sessions, received := newServiceWithReceiver(t, db)
 
-	token, err := sessions.Create(t.Context(), "user-1", "", "", "", time.Hour, true)
+	token, err := sessions.Create(t.Context(), user1, "", "", "", time.Hour, true)
 	require.NoError(t, err)
 	_, live, err := sessions.Validate(t.Context(), token)
 	require.NoError(t, err)
-	createGrant(t, db, "open-live", "user-1", "client-open", live.ID)
-	createGrant(t, db, "open-ended", "user-1", "client-open", "ended-session")
-	createGrant(t, db, "restricted-device", "user-1", "client-restricted", "")
+	createGrant(t, db, "open-live", user1, "client-open", live.ID)
+	createGrant(t, db, "open-ended", user1, "client-open", "ended-session")
+	createGrant(t, db, "restricted-device", user1, "client-restricted", "")
 
-	s.NotifyUser(t.Context(), "user-1")
+	s.NotifyUser(t.Context(), user1)
 
 	assert.ElementsMatch(t, []string{
-		"logout-token-user-1-client-open-",
-		"logout-token-user-1-client-open-" + live.ID,
-		"logout-token-user-1-client-restricted-",
+		"logout-token-" + user1 + "-client-open-",
+		"logout-token-" + user1 + "-client-open-" + live.ID,
+		"logout-token-" + user1 + "-client-restricted-",
 	}, receiveLogoutTokens(t, received, 3), "every client gets a token for all sessions, plus one per live session for clients that require a sid")
 }
 
@@ -346,7 +358,7 @@ func TestService_sendLogoutToken_refusesRedirects(t *testing.T) {
 	t.Cleanup(redirecting.Close)
 
 	s := &Service{tokenSigner: stubSigner{}, httpClient: newHTTPClient(redirecting.Client())}
-	err := s.sendLogoutToken(t.Context(), target{UserID: "user-1", ClientID: "client-1", LogoutURL: redirecting.URL})
+	err := s.sendLogoutToken(t.Context(), target{UserID: user1, ClientID: "client-1", LogoutURL: redirecting.URL})
 	require.ErrorContains(t, err, "302")
 	assert.False(t, redirectTargetHit)
 }
@@ -379,12 +391,12 @@ func TestService_notifyClients(t *testing.T) {
 	})
 
 	// Exceed the capacity group so idle actors cannot prevent later clients from receiving logout
-	targets := []target{{UserID: "user-1", ClientID: "client-fail", LogoutURL: failingServer.URL}}
+	targets := []target{{UserID: user1, ClientID: "client-fail", LogoutURL: failingServer.URL}}
 	expected := make([]string, 0, clientCount)
 	for i := range clientCount {
 		clientID := "api://example/client-" + strconv.Itoa(i)
-		targets = append(targets, target{UserID: "user-1", ClientID: clientID, LogoutURL: server.URL})
-		expected = append(expected, "logout-token-user-1-"+clientID+"-")
+		targets = append(targets, target{UserID: user1, ClientID: clientID, LogoutURL: server.URL})
+		expected = append(expected, "logout-token-"+user1+"-"+clientID+"-")
 	}
 	s.notifyClients(t.Context(), targets)
 
@@ -429,7 +441,7 @@ func TestService_sendLogoutToken_responseClassification(t *testing.T) {
 			t.Cleanup(server.Close)
 			s := &Service{tokenSigner: stubSigner{}, httpClient: newHTTPClient(server.Client())}
 
-			err := s.sendLogoutToken(t.Context(), target{UserID: "user-1", ClientID: "client-1", LogoutURL: server.URL})
+			err := s.sendLogoutToken(t.Context(), target{UserID: user1, ClientID: "client-1", LogoutURL: server.URL})
 			if test.status >= 200 && test.status < 300 {
 				require.NoError(t, err)
 				return
@@ -449,7 +461,7 @@ func TestService_sendLogoutToken_networkFailureIsRetryable(t *testing.T) {
 		}),
 	}
 
-	err := s.sendLogoutToken(t.Context(), target{UserID: "user-1", ClientID: "client-1", LogoutURL: "https://rp.example/logout"})
+	err := s.sendLogoutToken(t.Context(), target{UserID: user1, ClientID: "client-1", LogoutURL: "https://rp.example/logout"})
 	require.ErrorIs(t, err, transportErr)
 	assert.NotErrorIs(t, err, actor.ErrJobPermanentFailure)
 }

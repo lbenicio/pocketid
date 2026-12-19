@@ -49,7 +49,7 @@ type authorizationService struct {
 // Once the user is known, scopes they can never hold are dropped too, while an empty userID only validates the request before sign-in
 func (s *authorizationService) resolveGrant(ctx context.Context, clientID, userID, resource string, requestedScopes []string) (audience string, grantedScopes []string, consentKeys []string, err error) {
 	db := dbFromContext(ctx, s.db)
-	var client model.OidcClient
+	var client model.Client
 	err = db.Select("id", "client_type").First(&client, "id = ?", clientID).Error
 	if err != nil {
 		return "", nil, nil, err
@@ -89,6 +89,14 @@ type authorizationResult struct {
 	RequiresInteraction bool
 	InteractionID       string
 	Session             *Session
+	// EndSession asks the caller to sign the user out once the grant is issued, see signedInOnlyFor
+	EndSession bool
+}
+
+// signedInOnlyFor reports whether the user signed in only to grant a request made at requestedAt, because the session started after it and the user chose not to stay signed in
+// Such a session ends once the request is granted, so a shared computer is not left signed in to Pocket ID
+func signedInOnlyFor(sessionRemembered bool, authenticationTime, requestedAt time.Time) bool {
+	return !sessionRemembered && authenticationTime.After(requestedAt)
 }
 
 type promptValues []string
@@ -116,6 +124,7 @@ type authorizeInput struct {
 	sessionID                     string
 	authenticationMethod          string
 	authenticationTime            time.Time
+	sessionRemembered             bool
 	requester                     fosite.AuthorizeRequester
 	hasPushedAuthorizationRequest bool
 	interactionID                 string
@@ -225,12 +234,12 @@ func (s *authorizationService) authorize(ctx context.Context, input authorizeInp
 		}
 
 		// Build the token claims inside the transaction so they see the same data as the grant
-		claimsSource, txErr := s.claimsService.loadUserClaimsSource(ctx, result.Session.Subject, client.GetID())
+		claimsSource, txErr := s.claimsService.loadUserClaimsSource(ctx, result.Session.Subject, client.Client)
 		if txErr != nil {
 			return txErr
 		}
 
-		txErr = s.claimsService.applyTokenClaims(result.Session, input.requester.GetGrantedScopes(), claimsSource)
+		txErr = s.claimsService.applyTokenClaims(result.Session, client, input.requester.GetGrantedScopes(), claimsSource)
 		if txErr != nil {
 			return txErr
 		}
@@ -258,7 +267,7 @@ func (s *authorizationService) authorizeAuthenticated(ctx context.Context, req a
 		return authorizationResult{}, err
 	}
 
-	if !IsUserGroupAllowedToAuthorize(user, req.client.OidcClient) {
+	if !IsUserGroupAllowedToAuthorize(user, req.client.Client) {
 		// The wrapped application error lets the interaction error page translate the message by its code
 		return authorizationResult{}, fosite.ErrAccessDenied.WithWrap(apperror.OidcAccessDenied())
 	}
@@ -319,6 +328,12 @@ func (s *authorizationService) authorizeAuthenticated(ctx context.Context, req a
 
 	session := s.buildAuthorizedSession(req, interactionSession, authenticationTime)
 
+	// A session that ends with this grant must not take the grant with it, so the grant is not tied to a session, like a device grant
+	endSession := interactionSession != nil && signedInOnlyFor(req.sessionRemembered, req.authenticationTime, interactionSession.RequestedAt.ToTime())
+	if endSession {
+		session.SessionID = ""
+	}
+
 	grantResourceIndicator(req.requester, audience, grantedScopes)
 
 	authorizationEvent := auditlogs.EventClientAuthorization
@@ -329,13 +344,13 @@ func (s *authorizationService) authorizeAuthenticated(ctx context.Context, req a
 		s.auditLog.Create(ctx, authorizationEvent, req.meta.IPAddress, req.meta.UserAgent, req.userID, auditlogs.Data{"clientID": req.client.ID, "clientName": req.client.Name}, dbFromContext(ctx, s.db))
 	}
 
-	return authorizationResult{Session: session}, nil
+	return authorizationResult{Session: session, EndSession: endSession}, nil
 }
 
 func flagPkceSupportedClient(ctx context.Context, clientID string, tx *gorm.DB) error {
 	err := tx.
 		WithContext(ctx).
-		Model(&model.OidcClient{}).
+		Model(&model.Client{}).
 		Where("id = ?", clientID).
 		Update("pkce_supported", true).
 		Error
@@ -491,6 +506,15 @@ func (r interactionRequirements) any() bool {
 }
 
 func (s *authorizationService) createInteractionSession(ctx context.Context, requester fosite.AuthorizeRequester, requestParams map[string]string, sessionID string, requirements interactionRequirements) (InteractionSession, error) {
+	// Anyone can start an interaction, which keeps its parameters for an hour, so they are bounded like the URL most proxies accept
+	var size int
+	for key, value := range requestParams {
+		size += len(key) + len(value)
+	}
+	if size > maxInteractionParametersSize {
+		return InteractionSession{}, fosite.ErrInvalidRequest.WithHint("The authorization request is too large.")
+	}
+
 	parameters := make(map[string]string, len(requestParams))
 	maps.Copy(parameters, requestParams)
 
@@ -896,14 +920,14 @@ func (s *authorizationService) consent(ctx context.Context, userID string, clien
 		// Create the record without scopes if the user has not authorized the client yet, so concurrent consents lock the same row instead of racing to insert it
 		res := tx.
 			Clauses(clause.OnConflict{DoNothing: true}).
-			Create(&model.UserAuthorizedOidcClient{UserID: userID, ClientID: clientID, Scope: datatype.StringList{}, LastUsedAt: now})
+			Create(&model.UserAuthorizedClient{UserID: userID, ClientID: clientID, Scope: datatype.StringList{}, LastUsedAt: now})
 		if res.Error != nil {
 			return res.Error
 		}
 		created := res.RowsAffected == 1
 
 		// Lock the record so concurrent consents merge their scopes one after the other
-		var existing model.UserAuthorizedOidcClient
+		var existing model.UserAuthorizedClient
 		err := tx.
 			Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			First(&existing, "client_id = ? AND user_id = ?", clientID, userID).
@@ -915,7 +939,7 @@ func (s *authorizationService) consent(ctx context.Context, userID string, clien
 		// Merge the requested scopes into the authorized ones, since the user may authorize scopes for several resources
 		hasAlreadyAuthorizedClient = !created && consentScopesInclude(existing.Scope, scope)
 		return tx.
-			Model(&model.UserAuthorizedOidcClient{}).
+			Model(&model.UserAuthorizedClient{}).
 			Where("user_id = ? AND client_id = ?", userID, clientID).
 			Updates(map[string]any{
 				"scope":        mergeConsentScopes(existing.Scope, scope),
@@ -927,9 +951,9 @@ func (s *authorizationService) consent(ctx context.Context, userID string, clien
 }
 
 func (s *authorizationService) hasAuthorizedClient(ctx context.Context, clientID, userID string, scope []string) (bool, error) {
-	var userAuthorizedOidcClient model.UserAuthorizedOidcClient
+	var userAuthorizedClient model.UserAuthorizedClient
 	err := dbFromContext(ctx, s.db).
-		First(&userAuthorizedOidcClient, "client_id = ? AND user_id = ?", clientID, userID).
+		First(&userAuthorizedClient, "client_id = ? AND user_id = ?", clientID, userID).
 		Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -938,7 +962,7 @@ func (s *authorizationService) hasAuthorizedClient(ctx context.Context, clientID
 		return false, err
 	}
 
-	return consentScopesInclude(userAuthorizedOidcClient.Scope, scope), nil
+	return consentScopesInclude(userAuthorizedClient.Scope, scope), nil
 }
 
 func consentScopesInclude(authorizedScopes []string, requestedScopes []string) bool {
@@ -976,7 +1000,7 @@ func mergeConsentScopes(authorizedScopes []string, requestedScopes []string) dat
 }
 
 // IsUserGroupAllowedToAuthorize reports whether the user may use the group-restricted client.
-func IsUserGroupAllowedToAuthorize(user model.User, client model.OidcClient) bool {
+func IsUserGroupAllowedToAuthorize(user model.User, client model.Client) bool {
 	if !client.IsGroupRestricted {
 		return true
 	}

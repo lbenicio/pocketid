@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import * as Avatar from '@pocket-id/ui/avatar';
 	import * as DropdownMenu from '@pocket-id/ui/dropdown-menu';
 	import * as Tooltip from '@pocket-id/ui/tooltip';
 	import { m } from '#lib/paraglide/messages.js';
+	import type { Features } from '#lib/types/feature.type.ts';
 	import userStore from '#lib/stores/user-store.ts';
 	import { cachedProfilePicture } from '#lib/utils/cached-asset-util.ts';
 	import { setModeInstantly } from '#lib/utils/color-theme-util.ts';
@@ -28,6 +30,10 @@
 	let open = $state(false);
 	let jumping = $state(false);
 	let mcpServerOpen = $state(false);
+
+	// An MCP client signs in either as a CIMD client or with an API key, so with neither feature enabled the server can't be used
+	const features = $derived(page.data.features as Features | undefined);
+	const mcpServerUsable = $derived(!!(features?.cimd.enabled || features?.apiKeys.enabled));
 
 	const name = $derived($userStore?.displayName || $userStore?.username);
 
@@ -64,7 +70,7 @@
 								class={cn(
 									'focus-visible:outline-ring flex items-center rounded-sm outline-offset-[-2px] focus-visible:outline-2',
 									variant === 'row' &&
-										'text-fg hover:bg-fill-hover data-[state=open]:bg-fill-selected h-9 w-full gap-2.5 px-2.5 text-left text-sm transition-colors duration-(--dur-fast) active:scale-(--press-scale)',
+										'text-fg hover:bg-fill-hover data-[state=open]:bg-fill-selected h-9 w-full gap-2.5 px-2.5 text-start text-sm transition-colors duration-(--dur-fast) active:scale-(--press-scale)',
 									variant === 'rail' &&
 										'hover:bg-fill-hover data-[state=open]:bg-fill-selected size-9 justify-center',
 									variant === 'avatar' && 'rounded-full'
@@ -114,7 +120,7 @@
 					<IdCard />
 					{m.my_account()}
 				</DropdownMenu.Item>
-				{#if $userStore.isAdmin}
+				{#if $userStore.isAdmin && mcpServerUsable}
 					<DropdownMenu.Item onclick={() => (mcpServerOpen = true)}>
 						<Plug />
 						{m.mcp_server()}
@@ -147,7 +153,7 @@
 			{/if}
 			<DropdownMenu.Separator />
 			<DropdownMenu.Item onclick={signOut}>
-				<LogOut />
+				<LogOut class="rtl:-scale-x-100" />
 				{m.sign_out()}
 			</DropdownMenu.Item>
 			<!-- The top bar layout has no sidebar foot to carry the version -->

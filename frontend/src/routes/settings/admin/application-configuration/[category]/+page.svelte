@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import DocsLink from '#lib/components/docs-link.svelte';
-	import PagedBanner from '#lib/components/paged-banner.svelte';
+	import AttentionBanner from '#lib/components/attention-banner.svelte';
 	import PageHeader from '#lib/components/page-header.svelte';
 	import * as Tabs from '@pocket-id/ui/tabs';
 	import { m } from '#lib/paraglide/messages.js';
@@ -9,6 +9,7 @@
 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
 	import type { AllAppConfig } from '#lib/types/application-configuration.type.ts';
 	import { cssMs } from '#lib/utils/style.ts';
+	import { PersistedState } from 'runed';
 	import LockIcon from '~icons/solar/lock-keyhole-minimalistic-bold-duotone';
 	import { fade } from 'svelte/transition';
 	import type { Category } from '../categories.ts';
@@ -28,6 +29,12 @@
 
 	const appConfigService = new AppConfigService();
 
+	// Admins who set UI_CONFIG_DISABLED know why the settings are read-only, so the notice can be hidden on this browser
+	const envManagedNoticeDismissed = new PersistedState(
+		'config-env-managed-notice-dismissed',
+		false
+	);
+
 	async function updateAppConfig(updatedAppConfig: Partial<AllAppConfig>) {
 		appConfig = await appConfigService.update(updatedAppConfig);
 		appConfigStore.set({ ...$appConfigStore, ...appConfig });
@@ -40,12 +47,13 @@
 			id: 'general',
 			label: m.general(),
 			intro: () => m.config_general_intro({ appName }),
-			docs: 'https://pocket-id.org/docs/configuration/environment-variables#general'
+			docs: 'https://pocket-id.org/docs/configuration/appearance#name-and-home-page'
 		},
 		{
 			id: 'features',
 			label: m.config_tab_features(),
-			intro: () => m.config_features_intro({ appName })
+			intro: () => m.config_features_intro({ appName }),
+			docs: 'https://pocket-id.org/docs/configuration/features'
 		},
 		{
 			id: 'signup',
@@ -63,7 +71,7 @@
 			id: 'email',
 			label: m.email(),
 			intro: () => m.config_email_intro({ appName }),
-			docs: 'https://pocket-id.org/docs/configuration/environment-variables#email'
+			docs: 'https://pocket-id.org/docs/configuration/email'
 		},
 		{
 			id: 'ldap',
@@ -83,7 +91,8 @@
 		{
 			id: 'appearance',
 			label: m.appearance(),
-			intro: () => m.config_appearance_intro({ appName })
+			intro: () => m.config_appearance_intro({ appName }),
+			docs: 'https://pocket-id.org/docs/configuration/appearance'
 		}
 	]);
 
@@ -146,8 +155,8 @@
 		</div>
 
 		<Tabs.Content value={data.category} class="mt-8 flex flex-col gap-4">
-			{#if $appConfigStore.uiConfigDisabled}
-				<PagedBanner
+			{#if $appConfigStore.uiConfigDisabled && !envManagedNoticeDismissed.current}
+				<AttentionBanner
 					items={[
 						{
 							tone: 'info',
@@ -155,7 +164,8 @@
 							description: m.config_env_managed_description(),
 							icon: LockIcon,
 							docsHref:
-								'https://pocket-id.org/docs/configuration/environment-variables#overriding-the-ui-configuration'
+								'https://pocket-id.org/docs/configuration/environment-variables#overriding-the-ui-configuration',
+							onDismiss: () => (envManagedNoticeDismissed.current = true)
 						}
 					]}
 				/>
@@ -208,7 +218,11 @@
 							callback={updateAppConfig}
 						/>
 					{:else}
-						<AppConfigAppearanceForm envOverrides={data.envOverrides} callback={updateAppConfig} />
+						<AppConfigAppearanceForm
+							envOverrides={data.envOverrides}
+							envFiles={data.appConfig.assetEnvFiles}
+							callback={updateAppConfig}
+						/>
 					{/if}
 				</div>
 			{/key}

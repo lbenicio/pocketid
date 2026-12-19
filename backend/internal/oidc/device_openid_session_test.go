@@ -23,15 +23,16 @@ func TestDeviceCodeExchangeConsumesOpenIDConnectSession(t *testing.T) {
 		clientID = "test-client"
 	)
 	service, store, provider, userCode, deviceCode := newTestDeviceServiceWithCode(t, clientID, userID, false, nil)
-	require.NoError(t, service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, "", requestMeta{}))
+	_, err := service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), true, nil, "", requestMeta{})
+	require.NoError(t, err)
 
 	signature, err := provider.deviceStrategy.DeviceCodeSignature(t.Context(), deviceCode)
 	require.NoError(t, err)
 
 	// The approved authorization keeps an OpenID Connect session that expires together with the device code
 	var deviceSession, openIDSession OAuth2Session
-	require.NoError(t, store.db.First(&deviceSession, "kind = ? AND key = ?", sessionKindDeviceCode, signature).Error)
-	require.NoError(t, store.db.First(&openIDSession, "kind = ? AND key = ?", sessionKindOpenID, signature).Error)
+	require.NoError(t, store.db.First(&deviceSession, "kind = ? AND key = ?", sessionKindDeviceCode, sessionKey(signature)).Error)
+	require.NoError(t, store.db.First(&openIDSession, "kind = ? AND key = ?", sessionKindOpenID, sessionKey(signature)).Error)
 	require.NotNil(t, deviceSession.ExpiresAt)
 	require.NotNil(t, openIDSession.ExpiresAt)
 	require.True(t, deviceSession.ExpiresAt.ToTime().Equal(openIDSession.ExpiresAt.ToTime()))
@@ -62,11 +63,12 @@ func TestTokenHandlerDeviceCodeExchangeBuildsClaimsFromCurrentUserData(t *testin
 		clientID = "test-client"
 	)
 	service, store, provider, userCode, deviceCode := newTestDeviceServiceWithCode(t, clientID, userID, false, nil)
-	require.NoError(t, store.db.Model(&claimmappingpolicy.OidcClaimMappingPolicy{}).Where("is_default = ?", true).Update("claim_mappings", claimmappingpolicy.OidcClaimMappings{
+	require.NoError(t, store.db.Model(&claimmappingpolicy.ClaimMappingPolicy{}).Where("is_default = ?", true).Update("claim_mappings", claimmappingpolicy.ClaimMappings{
 		{ClaimName: "mail", SourceType: claimmappingpolicy.MappingSourceUserField, SourceValue: "email", Scope: []string{"openid"}, AccessToken: true, IDToken: true},
 	}).Error)
 	require.NoError(t, store.db.Model(&model.User{}).Where("id = ?", userID).Update("email", "approved@example.com").Error)
-	require.NoError(t, service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, "", requestMeta{}))
+	_, err := service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), true, nil, "", requestMeta{})
+	require.NoError(t, err)
 	require.NoError(t, store.db.Model(&model.User{}).Where("id = ?", userID).Update("email", "current@example.com").Error)
 
 	handler := newTokenHandler(provider, service.claimsService, nil, nil)
@@ -95,11 +97,12 @@ func TestRevokeUserClientSessionsRevokesApprovedDeviceCode(t *testing.T) {
 		clientID = "test-client"
 	)
 	service, store, provider, userCode, deviceCode := newTestDeviceServiceWithCode(t, clientID, userID, false, nil)
-	require.NoError(t, service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, "", requestMeta{}))
+	_, err := service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), true, nil, "", requestMeta{})
+	require.NoError(t, err)
 
 	require.NoError(t, RevokeUserClientSessions(t.Context(), store.db, userID, clientID))
 
-	_, err := exchangeDeviceCode(t, provider, clientID, deviceCode)
+	_, err = exchangeDeviceCode(t, provider, clientID, deviceCode)
 	require.ErrorIs(t, err, fosite.ErrInvalidGrant)
 }
 
@@ -121,7 +124,8 @@ func TestDeviceCodeLostRedemptionRaceRevokesGrant(t *testing.T) {
 		clientID = "test-client"
 	)
 	service, store, provider, userCode, deviceCode := newTestDeviceServiceWithCode(t, clientID, userID, false, nil)
-	require.NoError(t, service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, "", requestMeta{}))
+	_, err := service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), true, nil, "", requestMeta{})
+	require.NoError(t, err)
 
 	// The loser reads the device code before the winner redeems it
 	loser, err := newDeviceCodeAccessRequest(t, provider, clientID, deviceCode)

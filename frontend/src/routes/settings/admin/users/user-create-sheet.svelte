@@ -13,7 +13,7 @@
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
 	import { preventDefault } from '#lib/utils/event-util.ts';
 	import { createForm } from '#lib/utils/form-util.ts';
-	import { emptyToUndefined, usernameSchema } from '#lib/utils/zod-util.ts';
+	import { emailSchema, emptyToUndefined, usernameSchema } from '#lib/utils/zod-util.ts';
 	import { toast } from 'svelte-sonner';
 	import { untrack } from 'svelte';
 	import { get } from 'svelte/store';
@@ -35,7 +35,7 @@
 		lastName: emptyToUndefined(z.string().max(50)),
 		displayName: z.string().max(100),
 		username: usernameSchema,
-		email: get(appConfigStore).requireUserEmail ? z.email() : emptyToUndefined(z.email()),
+		email: get(appConfigStore).requireUserEmail ? emailSchema() : emptyToUndefined(emailSchema()),
 		emailVerified: z.boolean(),
 		isAdmin: z.boolean()
 	});
@@ -117,7 +117,6 @@
 				<FormInput
 					label={m.email()}
 					optional={!$appConfigStore.requireUserEmail}
-					description={m.email_used_for_login_codes()}
 					type="email"
 					bind:input={$inputs.email}
 				/>
@@ -130,6 +129,9 @@
 			</div>
 			<section class="flex flex-col gap-2 border-t pt-6">
 				<h3 class="text-title text-fg">{m.access()}</h3>
+				<FormInput labelFor="default-groups" label={m.groups()}>
+					<UserGroupInput bind:selectedGroupIds={groupIds} />
+				</FormInput>
 				<SettingRow
 					title={m.admin_privileges()}
 					description={m.admins_have_full_access_to_the_admin_panel()}
@@ -138,9 +140,6 @@
 						<Switch {...props} bind:checked={$inputs.isAdmin.value} />
 					{/snippet}
 				</SettingRow>
-				<FormInput labelFor="default-groups" label={m.groups()}>
-					<UserGroupInput bind:selectedGroupIds={groupIds} />
-				</FormInput>
 			</section>
 		</form>
 		{#snippet footer()}
